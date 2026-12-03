@@ -1500,7 +1500,7 @@ maybe_inject_new_cost_amount(Payment, _AdjustmentScenario) ->
 create_status_adjustment(Timestamp, Params, Change, St, Opts) ->
     #domain_InvoicePaymentAdjustmentStatusChange{
         target_status = TargetStatus,
-        domain_revision = RequestedRevision
+        domain_revision = AdjustedRevision
     } = Change,
     #domain_InvoicePayment{
         status = Status,
@@ -1509,7 +1509,7 @@ create_status_adjustment(Timestamp, Params, Change, St, Opts) ->
     ok = assert_adjustment_payment_status(Status),
     ok = assert_no_refunds(St),
     ok = assert_adjustment_payment_statuses(TargetStatus, Status),
-    Revision = status_adjustment_revision(TargetStatus, RequestedRevision, DomainRevision),
+    Revision = status_adjustment_revision(TargetStatus, AdjustedRevision, DomainRevision),
     OldCashFlow = get_cash_flow_for_status(Status, St),
     NewCashFlow = get_cash_flow_for_target_status(TargetStatus, Revision, St, Opts),
     AdjState =
