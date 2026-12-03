@@ -76,6 +76,7 @@
 -export([payment_adjustment_chargeback_success/1]).
 -export([payment_adjustment_captured_partial/1]).
 -export([payment_adjustment_captured_from_failed/1]).
+-export([payment_adjustment_captured_from_failed_with_revision/1]).
 -export([payment_adjustment_failed_from_captured/1]).
 -export([payment_adjustment_change_amount_and_captured/1]).
 -export([payment_adjustment_recalculates_changed_cost/1]).
@@ -362,6 +363,7 @@ groups() ->
             payment_adjustment_chargeback_success,
             payment_adjustment_captured_partial,
             payment_adjustment_captured_from_failed,
+            payment_adjustment_captured_from_failed_with_revision,
             payment_adjustment_failed_from_captured,
             payment_adjustment_change_amount_and_captured,
             payment_adjustment_recalculates_changed_cost,
@@ -720,6 +722,7 @@ init_per_testcase(Name, C) when
     Name == payment_adjustment_chargeback_success;
     Name == payment_adjustment_captured_partial;
     Name == payment_adjustment_captured_from_failed;
+    Name == payment_adjustment_captured_from_failed_with_revision;
     Name == payment_adjustment_failed_from_captured;
     Name == payment_adjustment_change_amount_and_captured;
     Name == payment_adjustment_recalculates_changed_cost;
@@ -2938,6 +2941,62 @@ payment_adjustment_captured_from_failed(C) ->
     ?assertEqual(PrvDiff, maps:get(own_amount, PrvAccount2) - maps:get(own_amount, PrvAccount1)),
     SysDiff = MrcAmount1 - PrvAmount1,
     ?assertEqual(SysDiff, maps:get(own_amount, SysAccount2) - maps:get(own_amount, SysAccount1)).
+
+-spec payment_adjustment_captured_from_failed_with_revision(config()) -> test_return().
+payment_adjustment_captured_from_failed_with_revision(C) ->
+    Client = cfg(client, C),
+    ShopConfigRef = cfg(shop_config_ref, C),
+    ok = hg_ct_helper:shop_set_terms(ShopConfigRef, ?trms(1)),
+    Amount = 42000,
+    InvoiceID = start_invoice(ShopConfigRef, <<"status adjustment revision">>, make_due_date(3), Amount, C),
+    PaymentParams = make_scenario_payment_params([temp, temp, temp, temp], ?pmt_sys(<<"visa-ref">>)),
+    ?payment_state(?payment(PaymentID)) = hg_client_invoicing:start_payment(InvoiceID, PaymentParams, Client),
+    PaymentID = await_payment_started(InvoiceID, PaymentID, Client),
+    {_CashFlow, _Route} = await_payment_cash_flow(InvoiceID, PaymentID, Client),
+    PaymentID = await_payment_session_started(InvoiceID, PaymentID, Client, ?processed()),
+    {failed, PaymentID, {failure, _}} = await_payment_process_failure(InvoiceID, PaymentID, Client, 3),
+    ?invoice_status_changed(?invoice_cancelled(<<"overdue">>)) = next_change(InvoiceID, Client),
+    ?payment_state(#domain_InvoicePayment{domain_revision = OriginalRevision}) =
+        hg_client_invoicing:get_payment(InvoiceID, PaymentID, Client),
+
+    ok = update_payment_terms_cashflow(?prv(100), get_payment_adjustment_provider_cashflow(actual)),
+    Revision = hg_domain:head(),
+    ?assertNotEqual(OriginalRevision, Revision),
+    Captured = {captured, #domain_InvoicePaymentCaptured{}},
+    Params = #payproc_InvoicePaymentAdjustmentParams{
+        reason = <<"capture with corrected terms">>,
+        scenario =
+            {status_change, #domain_InvoicePaymentAdjustmentStatusChange{
+                target_status = Captured,
+                domain_revision = Revision
+            }}
+    },
+    AdjustmentID = execute_payment_adjustment(InvoiceID, PaymentID, Params, Client),
+    #domain_InvoicePaymentAdjustment{
+        domain_revision = Revision,
+        old_cash_flow_inverse = [],
+        new_cash_flow = [_ | _]
+    } = hg_client_invoicing:get_payment_adjustment(InvoiceID, PaymentID, AdjustmentID, Client),
+    ?payment_state(#domain_InvoicePayment{status = Captured, domain_revision = OriginalRevision}) =
+        hg_client_invoicing:get_payment(InvoiceID, PaymentID, Client),
+    ?invoice_status_changed(?invoice_paid()) = next_change(InvoiceID, Client),
+    ?invoice_state(?invoice_w_status(?invoice_paid())) = hg_client_invoicing:get(InvoiceID, Client),
+    CashFlow = get_payment_cashflow_mapped(InvoiceID, PaymentID, Client),
+    ?assert(lists:member({{system, settlement}, {external, outcome}, 20}, CashFlow)),
+
+    Failed = ?failed({failure, #domain_Failure{code = <<"manual">>}}),
+    InvalidParams = Params#payproc_InvoicePaymentAdjustmentParams{
+        scenario =
+            {status_change, #domain_InvoicePaymentAdjustmentStatusChange{
+                target_status = Failed,
+                domain_revision = Revision
+            }}
+    },
+    {exception, #base_InvalidRequest{}} =
+        hg_client_invoicing:create_payment_adjustment(InvoiceID, PaymentID, InvalidParams, Client),
+    FailedID = execute_payment_adjustment(InvoiceID, PaymentID, make_status_adjustment_params(Failed), Client),
+    #domain_InvoicePaymentAdjustment{old_cash_flow_inverse = [_ | _], new_cash_flow = []} =
+        hg_client_invoicing:get_payment_adjustment(InvoiceID, PaymentID, FailedID, Client).
 
 -spec payment_adjustment_failed_from_captured(config()) -> test_return().
 payment_adjustment_failed_from_captured(C) ->

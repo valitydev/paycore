@@ -1499,7 +1499,8 @@ maybe_inject_new_cost_amount(Payment, _AdjustmentScenario) ->
 ) -> {adjustment(), result()}.
 create_status_adjustment(Timestamp, Params, Change, St, Opts) ->
     #domain_InvoicePaymentAdjustmentStatusChange{
-        target_status = TargetStatus
+        target_status = TargetStatus,
+        domain_revision = AdjustedRevision
     } = Change,
     #domain_InvoicePayment{
         status = Status,
@@ -1508,8 +1509,9 @@ create_status_adjustment(Timestamp, Params, Change, St, Opts) ->
     ok = assert_adjustment_payment_status(Status),
     ok = assert_no_refunds(St),
     ok = assert_adjustment_payment_statuses(TargetStatus, Status),
+    Revision = status_adjustment_revision(TargetStatus, AdjustedRevision, DomainRevision),
     OldCashFlow = get_cash_flow_for_status(Status, St),
-    NewCashFlow = get_cash_flow_for_target_status(TargetStatus, St, Opts),
+    NewCashFlow = get_cash_flow_for_target_status(TargetStatus, Revision, St, Opts),
     AdjState =
         {status_change, #domain_InvoicePaymentAdjustmentStatusChangeState{
             scenario = Change
@@ -1517,13 +1519,20 @@ create_status_adjustment(Timestamp, Params, Change, St, Opts) ->
     construct_adjustment(
         Timestamp,
         Params,
-        DomainRevision,
+        Revision,
         OldCashFlow,
         NewCashFlow,
         AdjState,
         [],
         St
     ).
+
+status_adjustment_revision(_TargetStatus, undefined, PaymentRevision) ->
+    PaymentRevision;
+status_adjustment_revision({captured, _}, Revision, _PaymentRevision) ->
+    Revision;
+status_adjustment_revision(_TargetStatus, _Revision, _PaymentRevision) ->
+    throw_invalid_request(<<"Domain revision can only be specified for a captured target status.">>).
 
 -spec create_transaction_info_adjustment(
     hg_datetime:timestamp(),
@@ -1607,14 +1616,15 @@ get_cash_flow_for_status({cancelled, _}, _St) ->
 get_cash_flow_for_status({failed, _}, _St) ->
     [].
 
--spec get_cash_flow_for_target_status(payment_status(), st(), opts()) -> final_cash_flow().
-get_cash_flow_for_target_status({captured, Captured}, St0, Opts) ->
+-spec get_cash_flow_for_target_status(payment_status(), hg_domain:revision(), st(), opts()) -> final_cash_flow().
+get_cash_flow_for_target_status({captured, Captured}, Revision, St0, Opts) ->
     Payment0 = get_payment(St0),
     Route = get_route(St0),
     Cost = get_captured_cost(Captured, Payment0),
     Allocation = get_captured_allocation(Captured),
     Payment1 = Payment0#domain_InvoicePayment{
-        cost = Cost
+        cost = Cost,
+        domain_revision = Revision
     },
     Payment2 =
         case Payment1 of
@@ -1627,7 +1637,6 @@ get_cash_flow_for_target_status({captured, Captured}, St0, Opts) ->
         end,
     Timestamp = get_payment_created_at(Payment2),
     St = St0#st{payment = Payment2},
-    Revision = Payment2#domain_InvoicePayment.domain_revision,
     VS = collect_validation_varset(St, Opts),
     ExchangeContext = get_exchange_context(St),
     Context = genlib_map:compact(#{
@@ -1641,9 +1650,9 @@ get_cash_flow_for_target_status({captured, Captured}, St0, Opts) ->
         exchange_context => ExchangeContext
     }),
     calculate_cashflow(Context, Opts);
-get_cash_flow_for_target_status({cancelled, _}, _St, _Opts) ->
+get_cash_flow_for_target_status({cancelled, _}, _Revision, _St, _Opts) ->
     [];
-get_cash_flow_for_target_status({failed, _}, _St, _Opts) ->
+get_cash_flow_for_target_status({failed, _}, _Revision, _St, _Opts) ->
     [].
 
 -spec calculate_cashflow(cashflow_context(), opts()) -> final_cash_flow().
