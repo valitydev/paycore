@@ -27,6 +27,9 @@
 -export([adapter_unreachable_quote_test/1]).
 -export([attempt_limit_test/1]).
 -export([termial_priority_test/1]).
+-export([nested_ruleset_priority_test/1]).
+-export([nested_ruleset_cascade_test/1]).
+-export([misconfigured_ruleset_entry_test/1]).
 
 %% Internal types
 
@@ -70,12 +73,15 @@ groups() ->
                 not_global_allow_route_test,
                 risk_unacceptable_no_route_test,
                 risk_unacceptable_alternative_route_test,
-                adapter_unreachable_route_test
+                adapter_unreachable_route_test,
+                nested_ruleset_priority_test,
+                misconfigured_ruleset_entry_test
             ]},
             adapter_unreachable_route_retryable_test,
             adapter_unreachable_quote_test,
             attempt_limit_test,
-            termial_priority_test
+            termial_priority_test,
+            nested_ruleset_cascade_test
         ]}
     ].
 
@@ -395,7 +401,54 @@ termial_priority_test(C) ->
     ),
     _ = set_retryable_errors(PartyID, []).
 
+%% Rulesets with entries: Pool p4000 [501 p1000, 1001 p500] · 401 p3000 · 601 p5000 with a
+%% false condition. The pool wins with its own priority, and 501 inside it.
+-spec nested_ruleset_priority_test(config()) -> test_return().
+nested_ruleset_priority_test(C) ->
+    WithdrawalID = start_withdrawal(600100, C),
+    ?assertEqual(succeeded, await_final_withdrawal_status(WithdrawalID)),
+    ?assertEqual([501], attempted_terminals(WithdrawalID)).
+
+%% Pool p4000 [401 p2000, 1001 p1000] · 501 p1000: the pool stays chosen while it has
+%% untried terminals
+-spec nested_ruleset_cascade_test(config()) -> test_return().
+nested_ruleset_cascade_test(C) ->
+    #{party_id := PartyID} = Env = prepare_standard_environment({600200, <<"RUB">>}, C),
+    _ = set_retryable_errors(PartyID, [<<"authorization_error">>]),
+    WithdrawalID = create_withdrawal(Env, 600200),
+    ?assertEqual(succeeded, await_final_withdrawal_status(WithdrawalID)),
+    ?assertEqual([401, 1001, 501], attempted_terminals(WithdrawalID)),
+    _ = set_retryable_errors(PartyID, []).
+
+%% An entry condition that can't be reduced fails the withdrawal with the misconfiguration
+-spec misconfigured_ruleset_entry_test(config()) -> test_return().
+misconfigured_ruleset_entry_test(C) ->
+    WithdrawalID = start_withdrawal(600300, C),
+    {failed, #{code := Code, reason := Reason}} = await_final_withdrawal_status(WithdrawalID),
+    ?assertEqual(<<"no_route_found">>, Code),
+    ?assertMatch({match, _}, re:run(Reason, <<"^\\{misconfiguration,">>)).
+
 %% Utils
+start_withdrawal(Amount, C) ->
+    create_withdrawal(prepare_standard_environment({Amount, <<"RUB">>}, C), Amount).
+
+create_withdrawal(#{wallet_id := WalletID, destination_id := DestinationID, party_id := PartyID}, Amount) ->
+    WithdrawalID = genlib:bsuuid(),
+    WithdrawalParams = #{
+        id => WithdrawalID,
+        destination_id => DestinationID,
+        wallet_id => WalletID,
+        party_id => PartyID,
+        body => {Amount, <<"RUB">>},
+        external_id => WithdrawalID
+    },
+    ok = ff_withdrawal_machine:create(WithdrawalParams, ff_entity_context:new()),
+    WithdrawalID.
+
+attempted_terminals(WithdrawalID) ->
+    {ok, Events} = ff_withdrawal_machine:events(WithdrawalID, {undefined, undefined}),
+    [T || {_, {ev, _, {route_changed, #{route := #{terminal_id := T}}}}} <- Events].
+
 set_retryable_errors(PartyID, ErrorList) ->
     application:set_env(ff_transfer, withdrawal, #{
         party_transient_errors => #{

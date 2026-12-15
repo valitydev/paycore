@@ -5,6 +5,7 @@
 
 -export([live/3]).
 -export([can_bind/2]).
+-export([max_failures/1]).
 
 -type affinity() :: dmsl_customer_thrift:'TerminalAffinity'().
 -type ttl() :: dmsl_domain_thrift:'RoutingAffinityTtl'() | undefined.
@@ -45,6 +46,17 @@ can_bind({Base, Timeout}, _Now) when (Base =:= since_bound orelse Base =:= since
     false;
 can_bind(_, _) ->
     true.
+
+%% Like the ttl, max_failures comes from a ruleset. A value cubasty would reject is dropped,
+%% so the attempt is still recorded, and failures just don't release the binding.
+-spec max_failures(integer() | undefined) -> pos_integer() | undefined.
+max_failures(MaxFailures) when is_integer(MaxFailures), MaxFailures >= 1 ->
+    MaxFailures;
+max_failures(undefined) ->
+    undefined;
+max_failures(MaxFailures) ->
+    _ = logger:error("Terminal affinity max_failures ~p is not positive and is dropped", [MaxFailures]),
+    undefined.
 
 deadline(Value) ->
     try

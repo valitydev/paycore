@@ -5,7 +5,6 @@
 -export([callbacks/0]).
 -export([compute_ruleset/3]).
 -export([resolve_terminal/2]).
--export([validate_candidate/1]).
 
 -include_lib("damsel/include/dmsl_domain_thrift.hrl").
 -include_lib("limiter_proto/include/limproto_limiter_thrift.hrl").
@@ -267,30 +266,25 @@ log_reject_context(State, Varset) ->
 callbacks() ->
     #{
         compute_ruleset => fun compute_ruleset/3,
-        resolve_terminal => fun resolve_terminal/2,
-        validate_candidate => fun validate_candidate/1
+        resolve_terminal => fun resolve_terminal/2
     }.
 
 -spec compute_ruleset(dmsl_domain_thrift:'RoutingRulesetRef'(), party_varset(), domain_revision()) ->
-    {ok, dmsl_domain_thrift:'RoutingRuleset'()}.
+    {ok, dmsl_payproc_thrift:'ComputedRoutingRuleset'()}.
 compute_ruleset(RulesetRef, VS, Revision) ->
-    case ff_party:compute_routing_ruleset(RulesetRef, VS, Revision) of
+    case ff_party:compute_routing(RulesetRef, VS, Revision) of
         {ok, Ruleset} ->
             {ok, Ruleset};
         {error, ruleset_not_found} ->
-            throw({misconfiguration, {ruleset, RulesetRef, not_found}})
+            throw({misconfiguration, {ruleset, RulesetRef, not_found}});
+        {error, {ruleset_misconfigured, Reason}} ->
+            throw({misconfiguration, {ruleset, RulesetRef, Reason}})
     end.
 
 -spec resolve_terminal(terminal_ref(), domain_revision()) -> {ok, provider_ref()}.
 resolve_terminal(TerminalRef, Revision) ->
     {ok, #domain_Terminal{provider_ref = ProviderRef}} = ff_domain_config:object(Revision, {terminal, TerminalRef}),
     {ok, ProviderRef}.
-
--spec validate_candidate(dmsl_domain_thrift:'RoutingCandidate'()) -> ok | no_return().
-validate_candidate(#domain_RoutingCandidate{allowed = {constant, Allowed}}) when is_boolean(Allowed) ->
-    ok;
-validate_candidate(Candidate) ->
-    throw({misconfiguration, {routing_candidate, Candidate}}).
 
 fill_accepted(Varset, Context, Routes) ->
     [

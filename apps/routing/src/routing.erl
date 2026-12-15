@@ -3,13 +3,27 @@
 -include_lib("damsel/include/dmsl_domain_thrift.hrl").
 
 -export([run/2, collect/4, fill/2, filter/2, check/3, hold/3, balance/1, select/1, choose_route/1]).
--export_type([step/0, route_choice_context/0]).
+-export_type([step/0, route_choice_context/0, choice_level/0, choice_option/0]).
 
 -type step() :: {atom(), fun((routing_ctx:t()) -> routing_ctx:t())}.
 -type route_choice_context() :: #{
     chosen_route => hg_route:t(),
     preferable_route => hg_route:t(),
     reject_reason => atom()
+}.
+%% A choice among the siblings of one ruleset: candidates and the routes chosen inside
+%% nested rulesets. Path holds the delegates leading to the level from the root ruleset.
+-type choice_level() :: #{
+    path := [hg_route:delegate()],
+    options := [choice_option()]
+}.
+%% Route is the candidate as it was collected, for a nested ruleset the route chosen in it.
+%% Scores are the ones the option was compared with on its level.
+-type choice_option() :: #{
+    route := hg_route:t(),
+    delegate => hg_route:delegate(),
+    scores := hg_route:score(),
+    chosen := boolean()
 }.
 -type initial_rejection_group() :: atom().
 -type check_result() :: ok | {error, term()}.
@@ -83,7 +97,11 @@ hold(State, Group, Hold) ->
 
 -spec balance(routing_ctx:t()) -> routing_ctx:t().
 balance(State) ->
-    fill(State, fun hg_route_balancer:fill/1).
+    case is_nested(routing_ctx:candidates(State)) of
+        %% Nested rulesets are balanced level by level while choosing, see choose_route/1
+        true -> State;
+        false -> fill(State, fun hg_route_balancer:fill/1)
+    end.
 
 -spec select(routing_ctx:t()) -> routing_ctx:t().
 select(State) ->
@@ -91,8 +109,8 @@ select(State) ->
         [] ->
             State;
         Routes ->
-            {Chosen, Meta} = choose_route(Routes),
-            routing_ctx:set_choosen(Chosen, Meta, State)
+            {Chosen, Meta, Levels} = choose(Routes),
+            routing_ctx:set_choice_levels(Levels, routing_ctx:set_choosen(Chosen, Meta, State))
     end.
 
 -spec filter_routes([hg_route:t()], [{atom(), term()}]) ->
@@ -135,10 +153,109 @@ get_rejection_reason([], _) ->
 
 -spec choose_route([hg_route:t()]) -> {hg_route:t(), route_choice_context()}.
 choose_route(Routes) ->
-    {ChosenScoredRoute, IdealRoute} = find_best_routes(Routes),
+    {Chosen, Meta, _Levels} = choose(Routes),
+    {Chosen, Meta}.
+
+-spec choose([hg_route:t()]) -> {hg_route:t(), route_choice_context(), [choice_level()]}.
+choose(Routes) ->
+    {ChosenScoredRoute, IdealRoute, Levels} =
+        case is_nested(Routes) of
+            true ->
+                find_best_nested_routes(Routes);
+            false ->
+                {Chosen, Ideal} = find_best_routes(Routes),
+                {Chosen, Ideal, []}
+        end,
     RouteChoiceContext = get_route_choice_context(ChosenScoredRoute, IdealRoute),
-    {ChosenScoredRoute, RouteChoiceContext}.
+    {ChosenScoredRoute, RouteChoiceContext, Levels}.
+
 %%
+
+is_nested(Routes) ->
+    lists:any(fun(Route) -> hg_route:chain(Route) =/= [] end, Routes).
+
+%% Rulesets are folded bottom up. On each level the siblings of one ruleset are compared:
+%% candidates and delegates. A delegate is represented by the route chosen inside its
+%% ruleset, with the delegate's own priority, weight and pin, and with the scores of the
+%% chosen route otherwise (fault detector, affinity, blacklist). Routes are balanced among
+%% siblings only. Returns the chosen and the ideal routes as they were given, and the levels
+%% of the choice: what each level compared, with the scores as they were compared. The root
+%% level comes first, and each level is followed by the levels below it.
+-spec find_best_nested_routes([hg_route:t()]) ->
+    {Chosen :: hg_route:t(), Ideal :: hg_route:t(), [choice_level()]}.
+find_best_nested_routes(Routes) ->
+    {{_, Chosen}, {_, Ideal}, Levels} = choose_level([{Route, hg_route:chain(Route), Route} || Route <- Routes], []),
+    {Chosen, Ideal, Levels}.
+
+choose_level(Items, Path) ->
+    Options = level_options(Items, Path),
+    Balanced = hg_route_balancer:fill([Route || #{chosen := {Route, _}} <- Options]),
+    Indexed = lists:zip3(lists:seq(1, length(Options)), Balanced, Options),
+    Chosen = [{Route, {Index, Origin}} || {Index, Route, #{chosen := {_, Origin}}} <- Indexed],
+    Ideal = [
+        {hg_route:set_weight(hg_route:weight(Balanced1), Route), Origin}
+     || {Balanced1, #{ideal := {Route, Origin}}} <- lists:zip(Balanced, Options)
+    ],
+    {ChosenRoute, {ChosenIndex, ChosenOrigin}} = fold_best_option(fun better_route/2, Chosen),
+    Level = #{
+        path => Path,
+        options => [
+            genlib_map:compact(#{
+                route => Origin,
+                delegate => maps:get(delegate, Option, undefined),
+                scores => hg_route:score(Balanced1),
+                chosen => Index =:= ChosenIndex
+            })
+         || {Index, Balanced1, #{chosen := {_, Origin}} = Option} <- Indexed
+        ]
+    },
+    Nested = lists:append([maps:get(levels, Option, []) || Option <- Options]),
+    {{ChosenRoute, ChosenOrigin}, fold_best_option(fun better_route_ideal/2, Ideal), [Level | Nested]}.
+
+%% Siblings keep the order of their first routes, so earlier siblings win ties. Routes under
+%% one delegate entry form one sibling, even when another entry refers to the same ruleset.
+level_options(Items, Path) ->
+    {Order, Groups} = lists:foldl(
+        fun
+            ({Route, [], Origin}, {OrderAcc, GroupsAcc}) ->
+                {[{candidate, Route, Origin} | OrderAcc], GroupsAcc};
+            ({Route, [#{entry := Entry} = Delegate | Chain], Origin}, {OrderAcc, GroupsAcc}) ->
+                Item = {Route, Chain, Origin},
+                case maps:find(Entry, GroupsAcc) of
+                    error ->
+                        {[{delegate, Entry, Delegate} | OrderAcc], GroupsAcc#{Entry => [Item]}};
+                    {ok, Group} ->
+                        {OrderAcc, GroupsAcc#{Entry => [Item | Group]}}
+                end
+        end,
+        {[], #{}},
+        Items
+    ),
+    [level_option(Option, Groups, Path) || Option <- lists:reverse(Order)].
+
+level_option({candidate, Route, Origin}, _Groups, _Path) ->
+    #{chosen => {Route, Origin}, ideal => {Route, Origin}};
+level_option({delegate, Entry, Delegate}, Groups, Path) ->
+    {{Chosen, ChosenOrigin}, {Ideal, IdealOrigin}, Levels} =
+        choose_level(lists:reverse(maps:get(Entry, Groups)), Path ++ [Delegate]),
+    #{
+        chosen => {hg_route:as_delegate(Delegate, Chosen), ChosenOrigin},
+        ideal => {hg_route:as_delegate(Delegate, Ideal), IdealOrigin},
+        delegate => Delegate,
+        levels => Levels
+    }.
+
+fold_best_option(Better, [First | Rest]) ->
+    lists:foldl(
+        fun({Route, Origin}, {BestRoute, BestOrigin}) ->
+            case Better(BestRoute, Route) of
+                {left, Winner} -> {Winner, BestOrigin};
+                {right, Winner} -> {Winner, Origin}
+            end
+        end,
+        First,
+        Rest
+    ).
 
 -spec find_best_routes([hg_route:t()]) -> {Chosen :: hg_route:t(), Ideal :: hg_route:t()}.
 find_best_routes([Route]) ->
@@ -158,12 +275,13 @@ find_best_routes([First | Rest]) ->
     ).
 
 select_better_route_ideal(Left, Right) ->
-    IdealLeft = set_ideal_score(Left),
-    IdealRight = set_ideal_score(Right),
-    Winner = select_better_route(IdealLeft, IdealRight),
-    case hg_route:equal(Winner, IdealLeft) of
-        true -> Left;
-        false -> Right
+    {_, Winner} = better_route_ideal(Left, Right),
+    Winner.
+
+better_route_ideal(Left, Right) ->
+    case better_route(set_ideal_score(Left), set_ideal_score(Right)) of
+        {left, _} -> {left, Left};
+        {right, _} -> {right, Right}
     end.
 
 set_ideal_score(Route0) ->
@@ -171,16 +289,18 @@ set_ideal_score(Route0) ->
     hg_route:set_conversion(1, 1.0, Route1).
 
 select_better_route(Left, Right) ->
+    {_, Winner} = better_route(Left, Right),
+    Winner.
+
+better_route(Left, Right) ->
     LeftPin = hg_route:pin_hash(Left),
     RightPin = hg_route:pin_hash(Right),
-    Res =
-        case {LeftPin, RightPin} of
-            _ when LeftPin /= ?ZERO, RightPin /= ?ZERO, RightPin == LeftPin ->
-                select_better_pinned_route(Left, Right);
-            _ ->
-                select_better_regular_route(Left, Right)
-        end,
-    Res.
+    case {LeftPin, RightPin} of
+        _ when LeftPin /= ?ZERO, RightPin /= ?ZERO, RightPin == LeftPin ->
+            select_better_pinned_route(Left, Right);
+        _ ->
+            select_better_regular_route(Left, Right)
+    end.
 
 select_better_pinned_route(Left, Right) ->
     %% Compare pinned siblings without the random bucket, then keep the bucket on the winner
@@ -188,26 +308,18 @@ select_better_pinned_route(Left, Right) ->
     GroupRandomCondition = max(hg_route:weight(Left), hg_route:weight(Right)),
     LeftScore = (hg_route:score(Left))#domain_PaymentRouteScores{
         random_condition = 0,
-        route_pin = erlang:phash2({
-            hg_route:pin_hash(Left),
-            hg_route:provider_ref(Left),
-            hg_route:terminal_ref(Left)
-        })
+        route_pin = erlang:phash2(hg_route:pin_identity(Left))
     },
     RightScore = (hg_route:score(Right))#domain_PaymentRouteScores{
         random_condition = 0,
-        route_pin = erlang:phash2({
-            hg_route:pin_hash(Right),
-            hg_route:provider_ref(Right),
-            hg_route:terminal_ref(Right)
-        })
+        route_pin = erlang:phash2(hg_route:pin_identity(Right))
     },
 
     case max(LeftScore, RightScore) of
         LeftScore ->
-            hg_route:set_weight(GroupRandomCondition, Left);
+            {left, hg_route:set_weight(GroupRandomCondition, Left)};
         RightScore ->
-            hg_route:set_weight(GroupRandomCondition, Right)
+            {right, hg_route:set_weight(GroupRandomCondition, Right)}
     end.
 
 select_better_regular_route(Left, Right) ->
@@ -219,9 +331,9 @@ select_better_regular_route(Left, Right) ->
     },
     case max(LeftScore, RightScore) of
         LeftScore ->
-            Left;
+            {left, Left};
         RightScore ->
-            Right
+            {right, Right}
     end.
 
 get_route_choice_context(SameRoute, SameRoute) ->
@@ -603,6 +715,183 @@ prefer_priority_over_conversion_test() ->
     Routes = [Route1, Route2, Route3],
 
     ?assertMatch({?trm(2), _}, balance_and_choose_route(Routes)).
+
+-define(rs(ID), #domain_RoutingRulesetRef{id = ID}).
+
+delegate(ID, Priority, Weight) ->
+    delegate(ID, ID, Priority, Weight).
+
+delegate(Entry, ID, Priority, Weight) ->
+    #{entry => Entry, ruleset_ref => ?rs(ID), priority => Priority, weight => Weight}.
+
+nested_route(TNum, Priority, Weight, Chain) ->
+    hg_route:set_chain(Chain, hg_route:set_priority(Priority, new_route(TNum, TNum, Weight, {1, 1.0}, {1, 1.0}))).
+
+choose_terminal(Routes) ->
+    {Route, _} = choose_route(Routes),
+    (hg_route:terminal_ref(Route))#domain_TerminalRef.id.
+
+%% C1 p3000 · Pool p2000 [C3, C4 with affinity] · C2 p1000: the pool keeps its place in the
+%% cascade, and affinity is compared inside the pool only
+-spec nested_cascade_test() -> _.
+nested_cascade_test() ->
+    Pool = delegate(10, 2000, 0),
+    C1 = nested_route(1, 3000, 0, []),
+    C2 = nested_route(2, 1000, 0, []),
+    C3 = nested_route(3, 1000, 50, [Pool]),
+    C4 = hg_route:set_affinity_rank(1, nested_route(4, 1000, 50, [Pool])),
+    ?assertEqual(1, choose_terminal([C1, C2, C3, C4])),
+    ?assertEqual(4, choose_terminal([C2, C3, C4])),
+    ?assertEqual(3, choose_terminal([C2, C3])),
+    ?assertEqual(2, choose_terminal([C2])).
+
+%% Priorities inside a ruleset are compared only with each other
+-spec nested_priorities_are_local_test() -> _.
+nested_priorities_are_local_test() ->
+    Provider = delegate(10, 1000, 0),
+    Sibling = nested_route(1, 2000, 0, []),
+    Main = nested_route(2, 5000, 0, [Provider]),
+    Reserve = nested_route(3, 1, 0, [Provider]),
+    ?assertEqual(1, choose_terminal([Main, Reserve, Sibling])),
+    ?assertEqual(2, choose_terminal([Main, Reserve])),
+    ?assertEqual(3, choose_terminal([Reserve])).
+
+%% Provider A (A1, A2) and B1 share traffic 50/50, and so do A1 and A2. After A1 fails,
+%% the share of A doesn't change
+-spec nested_two_level_weight_test() -> _.
+nested_two_level_weight_test() ->
+    _ = rand:seed(exsss, {1, 2, 3}),
+    A = delegate(10, 1000, 50),
+    A1 = nested_route(1, 1000, 50, [A]),
+    A2 = nested_route(2, 1000, 50, [A]),
+    B1 = nested_route(3, 1000, 50, []),
+    First = [choose_terminal([A1, A2, B1]) || _ <- lists:seq(1, 2000)],
+    ?assert(abs(count(1, First) - 500) < 80),
+    ?assert(abs(count(2, First) - 500) < 80),
+    ?assert(abs(count(3, First) - 1000) < 100),
+    Second = [choose_terminal([A2, B1]) || _ <- lists:seq(1, 2000)],
+    ?assert(abs(count(2, Second) - 1000) < 100).
+
+%% Two entries may refer to the same ruleset with different settings. Each is a sibling of
+%% its own: Low p1000 · C1 p1500 · High p2000, where Low and High both refer to ruleset 10
+-spec nested_same_ruleset_delegates_test() -> _.
+nested_same_ruleset_delegates_test() ->
+    Low = delegate(1, 10, 1000, 0),
+    High = delegate(3, 10, 2000, 0),
+    C1 = nested_route(1, 1500, 0, []),
+    ?assertEqual(2, choose_terminal([nested_route(2, 1000, 0, [Low]), C1, nested_route(2, 1000, 0, [High])])),
+    ?assertEqual(1, choose_terminal([nested_route(2, 1000, 0, [Low]), C1])).
+
+%% The delegate is chosen by its own fault detector state: the state of the route chosen
+%% inside its ruleset
+-spec nested_delegate_uses_chosen_route_scores_test() -> _.
+nested_delegate_uses_chosen_route_scores_test() ->
+    Pool = delegate(10, 2000, 0),
+    Dead = hg_route:set_availability(0, 0.1, nested_route(1, 1000, 0, [Pool])),
+    Sibling = nested_route(2, 1000, 0, []),
+    {Chosen, Meta} = choose_route([Dead, Sibling]),
+    ?assertEqual(?trm(2), hg_route:terminal_ref(Chosen)),
+    ?assertMatch(#{preferable_route := #{terminal_ref := ?trm(1)}, reject_reason := availability_condition}, Meta).
+
+%% Among pinned siblings a delegate is identified by its ruleset, so the choice among siblings
+%% doesn't depend on what is chosen inside
+-spec nested_delegate_pin_test() -> _.
+nested_delegate_pin_test() ->
+    PinHash = hg_payment_route_pin:hash(#{email => <<"example@mail.com">>}),
+    Pinned = fun(Delegate) -> Delegate#{pin_hash => PinHash} end,
+    A = Pinned(delegate(10, 1000, 50)),
+    B = Pinned(delegate(11, 1000, 50)),
+    Routes = [
+        nested_route(1, 1000, 50, [A]),
+        nested_route(2, 1000, 50, [A]),
+        nested_route(3, 1000, 50, [B]),
+        nested_route(4, 1000, 50, [B])
+    ],
+    Providers = lists:usort([
+        case choose_terminal(Routes) of
+            T when T < 3 -> a;
+            _ -> b
+        end
+     || _ <- lists:seq(1, 200)
+    ]),
+    ?assertEqual(1, length(Providers)),
+    %% Whatever is left inside, the provider stays the same
+    Expected = hd(Providers),
+    ?assertEqual(
+        [Expected],
+        lists:usort([
+            case choose_terminal([R || R <- Routes, hg_route:terminal_ref(R) =/= ?trm(Excluded)]) of
+                T when T < 3 -> a;
+                _ -> b
+            end
+         || Excluded <- [1, 2, 3, 4]
+        ])
+    ).
+
+%% C1 p3000 · Pool p4000 [C2 p1000, C3 p500]: each level records its options with the scores
+%% they were compared with, so the pool competes with its own priority, not with its route's
+-spec nested_choice_levels_test() -> _.
+nested_choice_levels_test() ->
+    Pool = delegate(2, 50, 4000, 0),
+    C1 = nested_route(1, 3000, 0, []),
+    C2 = nested_route(2, 1000, 0, [Pool]),
+    C3 = nested_route(3, 500, 0, [Pool]),
+    {Chosen, _Meta, Levels} = choose([C1, C2, C3]),
+    ?assertEqual(?trm(2), hg_route:terminal_ref(Chosen)),
+    Option = fun(#{route := R, scores := Scores, chosen := IsChosen} = O) ->
+        {
+            (hg_route:terminal_ref(R))#domain_TerminalRef.id,
+            maps:is_key(delegate, O),
+            Scores#domain_PaymentRouteScores.terminal_priority_rating,
+            IsChosen
+        }
+    end,
+    ?assertMatch(
+        [
+            #{path := [], options := [_, #{delegate := Pool}]},
+            #{path := [Pool], options := [_, _]}
+        ],
+        Levels
+    ),
+    ?assertEqual(
+        [
+            [{1, false, 3000, false}, {2, true, 4000, true}],
+            [{2, false, 1000, true}, {3, false, 500, false}]
+        ],
+        [lists:map(Option, Options) || #{options := Options} <- Levels]
+    ),
+    ?assertMatch({_, _, []}, choose([C1, nested_route(4, 1000, 0, [])])).
+
+%% A weighted level records the result of the draw: 1 for the option drawn, 0 for the rest
+-spec nested_choice_levels_weight_test() -> _.
+nested_choice_levels_weight_test() ->
+    A = delegate(10, 1000, 50),
+    {_, _, [#{options := Options} | _]} = choose([nested_route(1, 1000, 50, [A]), nested_route(2, 1000, 50, [])]),
+    Draws = [Scores#domain_PaymentRouteScores.random_condition || #{scores := Scores} <- Options],
+    ?assertEqual([0, 1], lists:sort(Draws)),
+    ?assertEqual([true], [
+        IsChosen
+     || #{scores := #domain_PaymentRouteScores{random_condition = 1}, chosen := IsChosen} <- Options
+    ]).
+
+-spec nested_balance_is_deferred_test() -> _.
+nested_balance_is_deferred_test() ->
+    Routes = [nested_route(1, 1000, 50, [delegate(10, 1000, 0)]), nested_route(2, 1000, 50, [])],
+    State = balance(routing_ctx:new(Routes)),
+    ?assertEqual(Routes, routing_ctx:candidates(State)).
+
+count(X, List) ->
+    length([Y || Y <- List, Y =:= X]).
+
+-spec affinity_after_priority_test() -> _.
+affinity_after_priority_test() ->
+    Bound = hg_route:set_affinity_rank(1, new_route(1, 1, 50, {1, 1.0}, {1, 1.0})),
+    Higher = hg_route:set_priority(?DOMAIN_CANDIDATE_PRIORITY + 1, new_route(2, 2, 50, {1, 1.0}, {1, 1.0})),
+    Same = new_route(3, 3, 50, {1, 1.0}, {1, 1.0}),
+    ?assertMatch({?trm(2), _}, balance_and_choose_route([Bound, Higher, Same])),
+    ?assertEqual(
+        [?trm(1)], lists:usort([element(1, balance_and_choose_route([Same, Bound])) || _ <- lists:seq(1, 100)])
+    ).
 
 -spec balance_surviving_routes_test() -> _.
 balance_surviving_routes_test() ->

@@ -1834,9 +1834,32 @@ get_adjustment_cashflow(#domain_InvoicePaymentAdjustment{new_cash_flow = Cashflo
         }}
 }).
 
-%% A payment made captured by an adjustment is recorded for its Customer, as one captured on
-%% its own is. A failed payment never reached the finalization that records it, and the record
-%% of a cancelled one is idempotent
+%% Attempt number after a route change. The event carries it, except events written before
+%% the field existed: those count as the next attempt. A route change that reports exhausted
+%% candidates keeps the current number. Old events don't mark that, so an old one counts as
+%% an attempt too. That's harmless: no route change follows it.
+next_attempt(_EventAttempt, true, #st{attempt = Attempt}) ->
+    Attempt;
+next_attempt(undefined, _Exhausted, #st{attempt = Attempt}) ->
+    Attempt + 1;
+next_attempt(EventAttempt, _Exhausted, #st{}) ->
+    EventAttempt.
+
+%% Adds the payment to its Customer, as pending, as soon as it starts. cubasty learns the
+%% final status from the payment events. The call is idempotent, so a retried step can
+%% repeat it.
+maybe_add_payment_to_customer(#st{payment = #domain_InvoicePayment{id = PaymentID, customer_id = CustomerID}} = St) when
+    CustomerID =/= undefined
+->
+    Opts = get_opts(St),
+    InvoiceID = get_invoice_id(get_invoice(Opts)),
+    hg_customer_client:add_payment(CustomerID, InvoiceID, PaymentID, get_party_config_ref(Opts));
+maybe_add_payment_to_customer(_St) ->
+    ok.
+
+%% A payment captured by an adjustment is added to its Customer, like one captured normally.
+%% It was already added when it started, unless an older release started it. The call is
+%% idempotent.
 maybe_add_adjusted_payment_to_customer(
     ?adjustment_target_status({captured, _}),
     #st{payment = #domain_InvoicePayment{id = PaymentID, customer_id = CustomerID}} = St
@@ -1863,6 +1886,7 @@ process_timeout(St) ->
 
 -spec process_timeout(activity(), action(), st()) -> machine_result().
 process_timeout({payment, shop_limit_initializing}, Action, St) ->
+    ok = maybe_add_payment_to_customer(St),
     process_shop_limit_initialization(Action, St);
 process_timeout({payment, shop_limit_failure}, Action, St) ->
     process_shop_limit_failure(Action, St);
@@ -2171,8 +2195,11 @@ produce_routing_events(#{error := Error} = Ctx, Revision, St) when Error =/= und
     %% skipped. And all limit's 'hold' operations will be rolled back.
     %% For same purpose in cascade routing we use route from unfiltered list of
     %% originally resolved candidates.
-    [?route_changed(Route, Candidates, RouteScores, RouteLimits, Decision), ?payment_rollback_started(Failure)];
-produce_routing_events(Ctx, Revision, _St) ->
+    [
+        ?route_changed(Route, Candidates, RouteScores, RouteLimits, Decision, undefined, true),
+        ?payment_rollback_started(Failure)
+    ];
+produce_routing_events(Ctx, Revision, #st{attempt = Attempt}) ->
     ok = log_route_choice_meta(Ctx, Revision),
     ChoosenRoute = routing_ctx:choosen_route(Ctx),
     Route = hg_route:to_payment_route(ChoosenRoute),
@@ -2181,7 +2208,8 @@ produce_routing_events(Ctx, Revision, _St) ->
     RouteScores = routing_ctx:route_scores(Ctx),
     RouteLimits = routing_ctx:route_limits(Ctx),
     Decision = build_route_decision_context(ChoosenRoute, Revision),
-    [?route_changed(Route, Candidates, RouteScores, RouteLimits, Decision)] ++
+    Choice = payment_routing:marshal_choice(routing_ctx:choice_levels(Ctx)),
+    [?route_changed(Route, Candidates, RouteScores, RouteLimits, Decision, Attempt + 1, undefined, Choice)] ++
         maybe_exchange_context_changed(ChoosenRoute).
 
 maybe_exchange_context_changed(#{exchange_context := ExchangeContext}) ->
@@ -2204,6 +2232,11 @@ build_route_decision_context(Route, Revision) ->
         affinity_ttl =
             case hg_route:affinity(Route) of
                 #domain_RoutingAffinity{ttl = Ttl} -> Ttl;
+                undefined -> undefined
+            end,
+        affinity_max_failures =
+            case hg_route:affinity(Route) of
+                #domain_RoutingAffinity{max_failures = MaxFailures} -> MaxFailures;
                 undefined -> undefined
             end
     }.
@@ -2502,6 +2535,7 @@ process_session(undefined, St0) ->
     Action = idle,
     case validate_processing_deadline(get_payment(St0), TargetType) of
         ok ->
+            ok = maybe_record_attempt(Target, St0),
             Events = start_session(Target),
             Result = {Events, timeout},
             {next, Result};
@@ -2520,6 +2554,45 @@ process_session(Session0, #st{repair_scenario = Scenario} = St) ->
     Session2 = hg_session:set_payment_info(PaymentInfo, Session1),
     {Result, Session3} = hg_session:process(Session2),
     finish_session_processing(get_activity(St), Result, Session3, St).
+
+%% Records each attempt for the Customer when its session starts, with or without an
+%% affinity setting: cubasty treats the last recorded attempt of a successful payment as the
+%% successful one. Idempotent by (payment, attempt), so a retried step can repeat it. An
+%% attempt that fails before its session starts isn't recorded, so numbers may have gaps.
+maybe_record_attempt(
+    ?processed(),
+    #st{attempt = Attempt, payment = #domain_InvoicePayment{id = PaymentID, customer_id = CustomerID}} = St
+) when CustomerID =/= undefined, Attempt > 0 ->
+    Opts = get_opts(St),
+    InvoiceID = get_invoice_id(get_invoice(Opts)),
+    Route = get_route(St),
+    PartyConfigRef = get_party_config_ref(Opts),
+    Affinity = attempt_affinity(St),
+    case
+        hg_customer_client:record_attempt(CustomerID, PartyConfigRef, {InvoiceID, PaymentID}, Attempt, Route, Affinity)
+    of
+        {ok, #customer_TerminalAffinity{}} ->
+            _ = hg_customer_metrics:bound(Route#domain_PaymentRoute.terminal),
+            ok;
+        {ok, undefined} ->
+            ok;
+        %% The Customer was deleted mid-payment or cubasty rejected the request. A retry
+        %% would get the same answer, so the payment goes on without the record.
+        {error, Reason} when Reason =:= customer_not_found; Reason =:= invalid_request ->
+            ok
+    end;
+maybe_record_attempt(_Target, _St) ->
+    ok.
+
+%% Affinity setting of the chosen candidate, from its route decision. Undefined, so the
+%% attempt binds nothing, if the candidate has no setting or its ttl is expired or invalid.
+attempt_affinity(#st{route_affinity = true, affinity_ttl = Ttl, affinity_max_failures = MaxFailures}) ->
+    case hg_terminal_affinity:can_bind(Ttl, erlang:system_time(millisecond)) of
+        true -> #domain_RoutingAffinity{ttl = Ttl, max_failures = hg_terminal_affinity:max_failures(MaxFailures)};
+        false -> undefined
+    end;
+attempt_affinity(#st{}) ->
+    undefined.
 
 -spec finish_session_processing(activity(), result(), hg_session:t(), st()) -> machine_result().
 finish_session_processing(Activity, {Events0, Action}, Session, St0) ->
@@ -2654,15 +2727,9 @@ process_result({payment, finalizing_accounter}, Action, St) ->
                 rollback_payment_cashflow(St)
         end,
     check_recurrent_token(St),
-    %% Only a captured payment binds. The binding goes first: it also remembers the payment
-    %% for the Customer, and only its outcome tells whether a separate AddPayment is needed.
-    %% A cancelled hold still saves its token and is recorded, as it was before bindings
-    Bound =
-        case Target of
-            ?captured() -> maybe_bind_terminal_affinity(St);
-            ?cancelled() -> not_bound
-        end,
-    _ = maybe_save_recurrent_token_to_customer(Bound, St),
+    %% Terminals are bound when each attempt's session starts, not here. A cancelled hold
+    %% still saves its recurrent token and is added to the Customer.
+    _ = maybe_save_recurrent_token_to_customer(St),
     NewAction = get_action(Target, Action, St),
     {done, {[?payment_status_changed(Target)], NewAction}}.
 
@@ -2722,41 +2789,7 @@ check_recurrent_token(#st{
 check_recurrent_token(_) ->
     ok.
 
--spec maybe_bind_terminal_affinity(st()) -> bound | not_bound.
-maybe_bind_terminal_affinity(
-    #st{
-        route_affinity = true,
-        affinity_ttl = Ttl,
-        payment = #domain_InvoicePayment{id = PaymentID, customer_id = CustomerID}
-    } = St
-) when CustomerID =/= undefined ->
-    Route = get_route(St),
-    case hg_terminal_affinity:can_bind(Ttl, erlang:system_time(millisecond)) of
-        true ->
-            Opts = get_opts(St),
-            InvoiceID = get_invoice_id(get_invoice(Opts)),
-            PartyConfigRef = get_party_config_ref(Opts),
-            case
-                hg_customer_client:bind_terminal_affinity(
-                    CustomerID, Route, Ttl, {InvoiceID, PaymentID}, PartyConfigRef
-                )
-            of
-                ok ->
-                    _ = hg_customer_metrics:bound(Route#domain_PaymentRoute.terminal),
-                    bound;
-                %% The Customer was deleted mid-payment, or cubasty rejected the request: there
-                %% is nothing to bind, and a retry of the step would get the same answer
-                {error, Reason} when Reason =:= customer_not_found; Reason =:= invalid_request ->
-                    not_bound
-            end;
-        false ->
-            not_bound
-    end;
-maybe_bind_terminal_affinity(_) ->
-    not_bound.
-
 maybe_save_recurrent_token_to_customer(
-    Bound,
     #st{
         payment = #domain_InvoicePayment{
             id = PaymentID,
@@ -2768,18 +2801,12 @@ maybe_save_recurrent_token_to_customer(
 ) when CustomerID =/= undefined ->
     Opts = get_opts(St),
     InvoiceID = get_invoice_id(get_invoice(Opts)),
-    %% A binding remembers the payment for the Customer with the same call, so AddPayment
-    %% is needed only when there was no binding: without it the payment is lost to the
-    %% personal account
-    ok =
-        case Bound of
-            bound -> ok;
-            not_bound -> hg_customer_client:add_payment(CustomerID, InvoiceID, PaymentID, get_party_config_ref(Opts))
-        end,
+    %% The payment was already added when it started. Adding it again is harmless and
+    %% covers payments started by an older release that didn't add them.
+    ok = hg_customer_client:add_payment(CustomerID, InvoiceID, PaymentID, get_party_config_ref(Opts)),
     _ = maybe_save_recurrent_token_to_bankcard(RecToken, Payer, St),
     maybe_link_bankcard_to_customer(CustomerID, Payer);
 maybe_save_recurrent_token_to_customer(
-    _Bound,
     #st{
         payment = #domain_InvoicePayment{
             payer = Payer
@@ -3534,6 +3561,11 @@ merge_change(
     Opts
 ) ->
     _ = validate_transition([{payment, S} || S <- [routing, processing_failure]], Change, St, Opts),
+    {invoice_payment_route_changed, #payproc_InvoicePaymentRouteChanged{
+        attempt = EventAttempt,
+        candidates_exhausted = Exhausted,
+        choice = Choice
+    }} = Change,
     Skip =
         case Decision of
             #payproc_RouteDecisionContext{skip_recurrent = true} ->
@@ -3556,12 +3588,21 @@ merge_change(
         activity = {payment, cash_flow_building},
         route_scores = hg_maybe:apply(fun(S) -> maps:merge(RouteScores, S) end, Scores, RouteScores),
         route_limits = hg_maybe:apply(fun(L) -> maps:merge(RouteLimits, L) end, Limits, RouteLimits),
+        %% Each attempt chooses anew, so only the latest choice is kept.
+        route_choice = Choice,
+        routes_exhausted = Exhausted =:= true,
         payment = Payment1,
         affinity_ttl =
             case Decision of
                 #payproc_RouteDecisionContext{affinity_ttl = Ttl} -> Ttl;
                 undefined -> undefined
             end,
+        affinity_max_failures =
+            case Decision of
+                #payproc_RouteDecisionContext{affinity_max_failures = MaxFailures} -> MaxFailures;
+                undefined -> undefined
+            end,
+        attempt = next_attempt(EventAttempt, Exhausted, St),
         route_affinity =
             case Decision of
                 #payproc_RouteDecisionContext{terminal_affinity = true} -> true;
@@ -4658,6 +4699,9 @@ terminal_affinities_snapshot_test_() ->
             ?_test(terminal_affinities_snapshot()),
             ?_test(customer_resolution()),
             ?_test(route_affinity_replay()),
+            ?_test(attempt_numbering()),
+            ?_test(attempt_recording()),
+            ?_test(payment_added_on_start()),
             {timeout, 30, ?_test(customer_finalization())}
         ]}.
 
@@ -4752,42 +4796,133 @@ route_affinity_replay() ->
     St0 = customer_finalization_state(),
     lists:foreach(
         fun(Ttl) ->
-            St = replay_route_affinity(#domain_RoutingAffinity{ttl = Ttl}, St0),
+            St = replay_route_affinity(#domain_RoutingAffinity{ttl = Ttl, max_failures = 3}, St0),
             ?assertEqual(Ttl, St#st.affinity_ttl),
+            ?assertEqual(3, St#st.affinity_max_failures),
             ?assert(St#st.route_affinity),
             Disabled = replay_route_affinity(undefined, St),
             ?assertEqual(undefined, Disabled#st.affinity_ttl),
+            ?assertEqual(undefined, Disabled#st.affinity_max_failures),
             ?assertNot(Disabled#st.route_affinity),
             ?assertEqual(true, (get_payment(Disabled))#domain_InvoicePayment.skip_recurrent)
         end,
         [undefined, {since_bound, 3600}, {since_last_use, 1800}, {deadline, <<"2030-01-01T00:00:00Z">>}]
     ),
-    ok = meck:expect(hg_customer_client, bind_terminal_affinity, 5, ok),
-    Before = meck:num_calls(hg_customer_client, bind_terminal_affinity, '_'),
+    ok = meck:expect(hg_customer_client, record_attempt, 6, {ok, undefined}),
+    Before = meck:num_calls(hg_customer_client, record_attempt, '_'),
+    %% A route decision from before ttl and max_failures existed: the binding has neither
     Legacy = #payproc_RouteDecisionContext{terminal_affinity = true},
-    St1 = replay_route_decision(Legacy, St0#st{affinity_ttl = {since_bound, 3600}}),
+    St1 = replay_route_decision(Legacy, St0#st{affinity_ttl = {since_bound, 3600}, affinity_max_failures = 3}),
     ?assertEqual(undefined, St1#st.affinity_ttl),
-    ?assertEqual(bound, maybe_bind_terminal_affinity(St1)),
-    ?assertEqual(Before + 1, meck:num_calls(hg_customer_client, bind_terminal_affinity, '_')),
+    ?assertEqual(undefined, St1#st.affinity_max_failures),
+    ?assertEqual(ok, maybe_record_attempt(?processed(), St1)),
     ?assert(
-        meck:called(hg_customer_client, bind_terminal_affinity, [
+        meck:called(hg_customer_client, record_attempt, [
             <<"customer">>,
-            get_route(St1),
-            undefined,
+            #domain_PartyConfigRef{id = <<"party">>},
             {<<"invoice">>, <<"payment">>},
-            #domain_PartyConfigRef{id = <<"party">>}
+            1,
+            get_route(St1),
+            #domain_RoutingAffinity{}
         ])
     ),
+    %% Without an affinity setting the attempt is still recorded, but binds nothing
     lists:foreach(
         fun(Decision) ->
             St2 = replay_route_decision(Decision, St0#st{affinity_ttl = {since_bound, 3600}}),
             ?assertNot(St2#st.route_affinity),
             ?assertEqual(undefined, St2#st.affinity_ttl),
-            ?assertEqual(not_bound, maybe_bind_terminal_affinity(St2))
+            ?assertEqual(ok, maybe_record_attempt(?processed(), St2)),
+            ?assert(
+                meck:called(hg_customer_client, record_attempt, [
+                    <<"customer">>,
+                    #domain_PartyConfigRef{id = <<"party">>},
+                    {<<"invoice">>, <<"payment">>},
+                    1,
+                    get_route(St2),
+                    undefined
+                ])
+            )
         end,
         [undefined, #payproc_RouteDecisionContext{}, #payproc_RouteDecisionContext{terminal_affinity = false}]
     ),
-    ?assertEqual(Before + 1, meck:num_calls(hg_customer_client, bind_terminal_affinity, '_')).
+    ?assertEqual(Before + 4, meck:num_calls(hg_customer_client, record_attempt, '_')).
+
+%% A route change carries its attempt number. One without it counts as the next attempt,
+%% and one that reports exhausted candidates keeps the current number.
+-dialyzer({nowarn_function, attempt_numbering/0}).
+attempt_numbering() ->
+    St0 = customer_finalization_state(),
+    Route = get_route(St0),
+    Decision = #payproc_RouteDecisionContext{},
+    Merge = fun(Change, St) -> merge_change(Change, St#st{activity = {payment, routing}}, #{}) end,
+    St1 = Merge(?route_changed(Route, [Route], #{}, #{}, Decision), St0),
+    ?assertEqual(1, St1#st.attempt),
+    St2 = Merge(?route_changed(Route, [Route], #{}, #{}, Decision), St1),
+    ?assertEqual(2, St2#st.attempt),
+    St3 = Merge(?route_changed(Route, [Route], #{}, #{}, Decision, 5, undefined), St2),
+    ?assertEqual(5, St3#st.attempt),
+    St4 = Merge(?route_changed(Route, [Route], #{}, #{}, Decision, undefined, true), St3),
+    ?assertEqual(5, St4#st.attempt),
+    %% Both fields survive marshalling
+    Changes = [
+        ?payment_ev(<<"payment">>, ?route_changed(Route, [Route], #{}, #{}, Decision, 2, undefined)),
+        ?payment_ev(<<"payment">>, ?route_changed(Route, [Route], #{}, #{}, Decision, undefined, true))
+    ],
+    {1, Bin} = hg_invoice:marshal_event_body({calendar:universal_time(), 0}, Changes),
+    ?assertEqual(Changes, hg_invoice:unmarshal_event_body(Bin)).
+
+%% An attempt is recorded with the chosen candidate's affinity setting. An expired or invalid
+%% ttl drops the whole setting, an invalid max_failures only itself. The attempt is recorded
+%% either way.
+-dialyzer({nowarn_function, attempt_recording/0}).
+attempt_recording() ->
+    St0 = customer_finalization_state(),
+    Record = fun(St) ->
+        ok = meck:reset(hg_customer_client),
+        ok = meck:expect(hg_customer_client, record_attempt, 6, {ok, undefined}),
+        ?assertEqual(ok, maybe_record_attempt(?processed(), St)),
+        {
+            meck:capture(1, hg_customer_client, record_attempt, 6, 4),
+            meck:capture(1, hg_customer_client, record_attempt, 6, 6)
+        }
+    end,
+    Bound = #domain_RoutingAffinity{ttl = {since_bound, 3600}, max_failures = 3},
+    ?assertEqual({1, Bound}, Record(replay_route_affinity(Bound, St0))),
+    ?assertEqual(
+        {1, undefined},
+        Record(replay_route_affinity(#domain_RoutingAffinity{ttl = {deadline, <<"2000-01-01T00:00:00Z">>}}, St0))
+    ),
+    ?assertEqual(
+        {1, undefined}, Record(replay_route_affinity(#domain_RoutingAffinity{ttl = {since_bound, -1}}, St0))
+    ),
+    ?assertEqual(
+        {1, #domain_RoutingAffinity{}}, Record(replay_route_affinity(#domain_RoutingAffinity{max_failures = 0}, St0))
+    ),
+    St = replay_route_affinity(Bound, St0),
+    %% Only processing sessions are recorded, and only for payments with a Customer
+    BeforeSkipped = meck:num_calls(hg_customer_client, record_attempt, '_'),
+    ?assertEqual(ok, maybe_record_attempt(?captured(), St)),
+    NoPayer = St#st{payment = (get_payment(St))#domain_InvoicePayment{customer_id = undefined}},
+    ?assertEqual(ok, maybe_record_attempt(?processed(), NoPayer)),
+    ?assertEqual(BeforeSkipped, meck:num_calls(hg_customer_client, record_attempt, '_')),
+    %% The Customer was deleted mid-payment or cubasty rejected the request: the payment
+    %% goes on without the record
+    lists:foreach(
+        fun(Rejection) ->
+            ok = meck:expect(hg_customer_client, record_attempt, 6, {error, Rejection}),
+            ?assertEqual(ok, maybe_record_attempt(?processed(), St))
+        end,
+        [customer_not_found, invalid_request]
+    ),
+    %% Any other error fails the step before the session starts. The retried step records
+    %% the attempt again, idempotently.
+    ok = meck:expect(hg_customer_client, record_attempt, fun record_attempt_timeout/6),
+    ?assertError({woody_error, _}, maybe_record_attempt(?processed(), St)).
+
+-spec record_attempt_timeout(_, _, _, _, _, _) -> no_return().
+record_attempt_timeout(_CustomerID, _PartyRef, _Payment, _Attempt, _Route, _Affinity) ->
+    erlang:error({woody_error, {internal, resource_unavailable, <<"timeout">>}}).
 
 replay_route_affinity(Affinity, St) ->
     Route0 = hg_route:new(1, ?prv(1), ?trm(1), 50, 0, 0),
@@ -4824,7 +4959,23 @@ replay_route_decision(Decision, St) ->
     ),
     ?assertEqual(Replayed#st.affinity_ttl, Restored#st.affinity_ttl),
     ?assertEqual(Replayed#st.route_affinity, Restored#st.route_affinity),
+    ?assertEqual(Replayed#st.affinity_max_failures, Restored#st.affinity_max_failures),
     Replayed#st{activity = St#st.activity, cash_flow = St#st.cash_flow}.
+
+%% The payment is added to its Customer in its first step, before anything can fail it
+payment_added_on_start() ->
+    St = (customer_finalization_state())#st{activity = {payment, shop_limit_initializing}},
+    ok = meck:expect(hg_customer_client, add_payment, 4, ok),
+    ?assertEqual(ok, maybe_add_payment_to_customer(St)),
+    ?assert(
+        meck:called(hg_customer_client, add_payment, [
+            <<"customer">>, <<"invoice">>, <<"payment">>, #domain_PartyConfigRef{id = <<"party">>}
+        ])
+    ),
+    Before = meck:num_calls(hg_customer_client, add_payment, '_'),
+    NoPayer = St#st{payment = (get_payment(St))#domain_InvoicePayment{customer_id = undefined}},
+    ?assertEqual(ok, maybe_add_payment_to_customer(NoPayer)),
+    ?assertEqual(Before, meck:num_calls(hg_customer_client, add_payment, '_')).
 
 -dialyzer({nowarn_function, customer_finalization/0}).
 customer_finalization() ->
@@ -4869,42 +5020,22 @@ customer_finalization() ->
             end,
             [undefined, {since_bound, 3600}, {since_last_use, 1800}, {deadline, <<"2100-01-01T00:00:00Z">>}]
         ),
-        Before = meck:num_calls(hg_customer_client, bind_terminal_affinity, '_'),
-        BeforeAddPayment = meck:num_calls(hg_customer_client, add_payment, '_'),
-        Expired = replay_route_affinity(
-            #domain_RoutingAffinity{ttl = {deadline, <<"2000-01-01T00:00:00Z">>}}, St0
-        ),
-        Negative = replay_route_affinity(#domain_RoutingAffinity{ttl = {since_bound, -1}}, St0),
-        %% There was no binding at all — the payment is remembered for the Customer by a
-        %% separate call, otherwise it is lost to the personal account
+        %% Finalization binds nothing, whatever the affinity setting: the attempt was bound
+        %% when its session started
         lists:foreach(
-            fun(NotBound) ->
-                ?assertMatch({done, _}, process_result({payment, finalizing_accounter}, idle, NotBound))
-            end,
-            [St#st{route_affinity = false}, Expired, Negative]
+            fun(Final) -> assert_customer_finalization(Final) end,
+            [
+                St#st{route_affinity = false},
+                replay_route_affinity(#domain_RoutingAffinity{ttl = {deadline, <<"2000-01-01T00:00:00Z">>}}, St0)
+            ]
         ),
-        ?assertEqual(Before, meck:num_calls(hg_customer_client, bind_terminal_affinity, '_')),
-        ?assertEqual(BeforeAddPayment + 3, meck:num_calls(hg_customer_client, add_payment, '_')),
-        %% The Customer was deleted mid-payment, or cubasty rejected the bind: the step completes
-        %% without a binding, and the payment goes on to AddPayment
-        lists:foreach(
-            fun(Rejection) ->
-                ok = meck:expect(hg_customer_client, bind_terminal_affinity, 5, {error, Rejection}),
-                BeforeRejected = meck:num_calls(hg_customer_client, add_payment, '_'),
-                ?assertMatch({done, _}, process_result({payment, finalizing_accounter}, idle, St)),
-                ?assertEqual(BeforeRejected + 1, meck:num_calls(hg_customer_client, add_payment, '_'))
-            end,
-            [customer_not_found, invalid_request]
-        ),
-        %% A cancelled hold binds nothing but is still recorded for the Customer, as before
-        BeforeBind = meck:num_calls(hg_customer_client, bind_terminal_affinity, '_'),
+        %% A cancelled hold is still added to the Customer
         BeforeCancelled = meck:num_calls(hg_customer_client, add_payment, '_'),
         Cancelled = ?cancelled_with_reason(<<"cancel">>),
         ?assertEqual(
             {done, {[?payment_status_changed(Cancelled)], idle}},
             process_result({payment, finalizing_accounter}, idle, St#st{target = Cancelled})
         ),
-        ?assertEqual(BeforeBind, meck:num_calls(hg_customer_client, bind_terminal_affinity, '_')),
         ?assertEqual(BeforeCancelled + 1, meck:num_calls(hg_customer_client, add_payment, '_')),
         ?assertEqual(0, meck:num_calls(hg_route_collector, get_routes, '_')),
         %% Nothing is swallowed: a failing customer operation fails the step after the commits,
@@ -4917,8 +5048,7 @@ customer_finalization() ->
                 ?assertError({woody_error, _}, process_result({payment, finalizing_accounter}, idle, Failing))
             end,
             [
-                {bind_terminal_affinity, fun(_, _, _, _, _) -> erlang:error(Timeout) end, St},
-                {add_payment, fun(_, _, _, _) -> erlang:error(Timeout) end, St#st{route_affinity = false}},
+                {add_payment, fun(_, _, _, _) -> erlang:error(Timeout) end, St},
                 {link_bank_card, fun(_, _) -> erlang:error(Timeout) end, St}
             ]
         )
@@ -4934,11 +5064,11 @@ assert_customer_finalization(St) ->
         ok
     end),
     ok = customer_operations_succeed(),
-    ok = meck:expect(hg_customer_client, bind_terminal_affinity, fun(CustomerID, Route, Ttl, Payment, PartyRef) ->
-        Caller ! {Ref, bind, CustomerID, Route, Ttl, Payment, PartyRef},
+    ok = meck:expect(hg_customer_client, add_payment, fun(CustomerID, InvoiceID, PaymentID, PartyRef) ->
+        Caller ! {Ref, add_payment, CustomerID, InvoiceID, PaymentID, PartyRef},
         ok
     end),
-    BeforeAddPayment = meck:num_calls(hg_customer_client, add_payment, '_'),
+    BeforeRecord = meck:num_calls(hg_customer_client, record_attempt, '_'),
     ?assertEqual(
         {done, {[?payment_status_changed(St#st.target)], idle}},
         process_result({payment, finalizing_accounter}, idle, St)
@@ -4947,20 +5077,18 @@ assert_customer_finalization(St) ->
         {Ref, committed} -> ok
     after 0 -> error(accounting_not_committed)
     end,
-    ExpectedTtl = St#st.affinity_ttl,
+    %% Added again on finalization, for payments started by a release that didn't add them
     receive
-        {Ref, bind, <<"customer">>, #domain_PaymentRoute{provider = ?prv(1), terminal = ?trm(1)}, ExpectedTtl,
-            {<<"invoice">>, <<"payment">>}, #domain_PartyConfigRef{id = <<"party">>}} ->
+        {Ref, add_payment, <<"customer">>, <<"invoice">>, <<"payment">>, #domain_PartyConfigRef{id = <<"party">>}} ->
             ok
-    after 0 -> error(affinity_not_bound)
+    after 0 -> error(payment_not_added)
     end,
-    %% A binding that went through has already remembered the payment for the Customer
-    ?assertEqual(BeforeAddPayment, meck:num_calls(hg_customer_client, add_payment, '_')).
+    ?assertEqual(BeforeRecord, meck:num_calls(hg_customer_client, record_attempt, '_')).
 
 customer_operations_succeed() ->
     ok = meck:expect(hg_customer_client, add_payment, 4, ok),
     ok = meck:expect(hg_customer_client, link_bank_card, 2, ok),
-    ok = meck:expect(hg_customer_client, bind_terminal_affinity, 5, ok).
+    ok = meck:expect(hg_customer_client, record_attempt, 6, {ok, undefined}).
 
 customer_finalization_state() ->
     Cash = ?cash(1000, <<"RUB">>),

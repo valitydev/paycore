@@ -29,11 +29,13 @@ services:
         condition: service_healthy
       cubasty:
         condition: service_healthy
+      kafka:
+        condition: service_healthy
     working_dir: $PWD
     command: /sbin/init
 
   dmt:
-    image: ghcr.io/valitydev/dominant-v2:sha-69c62e4
+    image: ghcr.io/valitydev/dominant-v2:sha-25875ff
     command: /opt/dmt/bin/dmt foreground
     environment:
       DMT_KAFKA_ENABLED: "0"
@@ -115,7 +117,7 @@ services:
       retries: 20
 
   party-management:
-    image: ghcr.io/valitydev/party-management:sha-9c7f354
+    image: ghcr.io/valitydev/party-management:sha-2fffe08-epic-XYZ-652-routing_groups
     command: /opt/party-management/bin/party-management foreground
     volumes:
       - ./test/party-management/sys.config:/opt/party-management/releases/0.1/sys.config
@@ -133,18 +135,50 @@ services:
       retries: 10
 
   cubasty:
-    image: ghcr.io/valitydev/cubasty:sha-8091152
+    image: ghcr.io/valitydev/cubasty:sha-0ced655-epic-XYZ-652-routing_groups
     volumes:
       - ./test/cubasty/sys.config:/opt/cs/releases/0.1/sys.config
     hostname: cubasty
     depends_on:
       db:
         condition: service_healthy
+      kafka:
+        condition: service_healthy
     healthcheck:
       test: "/opt/cs/bin/cs ping"
       interval: 5s
       timeout: 3s
       retries: 20
+
+  # Events of invoice machines, published by cdc_progressor in the tests and consumed by
+  # cubasty. Healthy once the topics cdc_progressor writes to exist: it sends in WAL order
+  # and stops on a failed send, so a missing topic would hold back every event after it.
+  kafka:
+    image: apache/kafka:3.9.1
+    hostname: kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_HEAP_OPTS: -Xmx512m -Xms256m
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          for t in mg-events-invoice mg-lifecycle-invoice; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists
+          --topic $$t --partitions 1 --replication-factor 1 || exit 1; done
+      interval: 5s
+      timeout: 30s
+      retries: 30
 
   db:
     image: postgres:17

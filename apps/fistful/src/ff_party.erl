@@ -72,7 +72,7 @@
 -export([validate_wallet_limits/2]).
 -export([get_terms/3]).
 -export([compute_payment_institution/3]).
--export([compute_routing_ruleset/3]).
+-export([compute_routing/3]).
 -export([compute_provider_terminal_terms/4]).
 -export([get_withdrawal_cash_flow_plan/1]).
 
@@ -90,7 +90,7 @@
 -type payinst_ref() :: ff_payment_institution:payinst_ref().
 -type payment_institution() :: dmsl_domain_thrift:'PaymentInstitution'().
 -type routing_ruleset_ref() :: dmsl_domain_thrift:'RoutingRulesetRef'().
--type routing_ruleset() :: dmsl_domain_thrift:'RoutingRuleset'().
+-type computed_routing_ruleset() :: dmsl_payproc_thrift:'ComputedRoutingRuleset'().
 -type provider_ref() :: dmsl_domain_thrift:'ProviderRef'().
 -type terminal_ref() :: dmsl_domain_thrift:'TerminalRef'().
 -type method_ref() :: dmsl_domain_thrift:'PaymentMethodRef'().
@@ -259,15 +259,17 @@ compute_payment_institution(PaymentInstitutionRef, Varset, DomainRevision) ->
             {error, payinst_not_found}
     end.
 
--spec compute_routing_ruleset(RoutingRulesetRef, Varset, DomainRevision) -> Result when
+-spec compute_routing(RoutingRulesetRef, Varset, DomainRevision) -> Result when
     RoutingRulesetRef :: routing_ruleset_ref(),
     Varset :: ff_varset:varset(),
     DomainRevision :: domain_revision(),
-    Result :: {ok, routing_ruleset()} | {error, ruleset_not_found}.
-compute_routing_ruleset(RoutingRulesetRef, Varset, DomainRevision) ->
+    Result ::
+        {ok, computed_routing_ruleset()}
+        | {error, ruleset_not_found | {ruleset_misconfigured, binary()}}.
+compute_routing(RoutingRulesetRef, Varset, DomainRevision) ->
     DomainVarset = ff_varset:encode(Varset),
     {Client, Context} = get_party_client(),
-    Result = party_client_thrift:compute_routing_ruleset(
+    Result = party_client_thrift:compute_routing(
         RoutingRulesetRef,
         DomainRevision,
         DomainVarset,
@@ -278,7 +280,9 @@ compute_routing_ruleset(RoutingRulesetRef, Varset, DomainRevision) ->
         {ok, RoutingRuleset} ->
             {ok, RoutingRuleset};
         {error, #payproc_RuleSetNotFound{}} ->
-            {error, ruleset_not_found}
+            {error, ruleset_not_found};
+        {error, #payproc_RuleSetMisconfigured{reason = Reason}} ->
+            {error, {ruleset_misconfigured, Reason}}
     end.
 
 -spec compute_provider_terminal_terms(ProviderRef, TerminalRef, Varset, DomainRevision) -> Result when
