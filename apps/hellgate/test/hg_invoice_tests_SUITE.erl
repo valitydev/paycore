@@ -1656,8 +1656,7 @@ payment_w_misconfigured_routing_failed(C) ->
         ?payment_ev(PaymentID, ?risk_score_changed(_)),
         ?payment_ev(PaymentID, ?payment_status_changed(?failed({failure, Failure})))
     ] = next_changes(InvoiceID, 5, Client),
-    Reason = genlib:format({routing_decisions, {delegates, []}}),
-    ?assertRouteNotFound(Failure, {unknown, {misconfiguration, _}}, Reason).
+    ?assertRouteNotFound(Failure, {unknown, {misconfiguration, _}}, <<"No routing delegate matches">>).
 
 payment_w_misconfigured_routing_failed_fixture(_Revision, _C) ->
     [
@@ -1665,8 +1664,7 @@ payment_w_misconfigured_routing_failed_fixture(_Revision, _C) ->
             ?ruleset(2),
             <<"Main">>,
             % NOTE
-            % Both those delegates won't evaluate so the ruleset should compute to an empty
-            % list of delegates.
+            % Both those delegates won't evaluate so the ruleset can't be computed.
             {delegates, [
                 ?delegate(
                     <<"Inexistent merchant">>,

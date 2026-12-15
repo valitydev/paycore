@@ -23,6 +23,8 @@
 -export([rejected_by_table_prohibitions/1]).
 -export([empty_candidate_ok/1]).
 -export([ruleset_misconfig/1]).
+-export([prohibition_ruleset_misconfig/1]).
+-export([ruleset_not_found/1]).
 -export([choice_context_formats_ok/1]).
 -export([empty_terms_allow_test/1]).
 -export([not_reduced_terms_allow_test/1]).
@@ -39,6 +41,8 @@
 -define(PROVIDER_MIN_ALLOWED_W_EXTRA_CASH(ExtraCash), ?cash(1000 + ExtraCash, <<"RUB">>)).
 -define(dummy_party_config_ref, #domain_PartyConfigRef{id = <<"dummy_party_id">>}).
 -define(party_config_ref_for_ruleset_w_no_delegates, #domain_PartyConfigRef{id = <<"dummy_party_id_1">>}).
+-define(party_config_ref_for_misconfigured_prohibition, #domain_PartyConfigRef{id = <<"dummy_party_id_2">>}).
+-define(party_config_ref_for_missing_ruleset, #domain_PartyConfigRef{id = <<"dummy_party_id_3">>}).
 -define(shop_id_for_ruleset_w_priority_distribution_1, <<"dummy_shop_id">>).
 -define(shop_id_for_ruleset_w_priority_distribution_2, <<"dummy_another_shop_id">>).
 -define(assert_set_equal(S1, S2), ?assertEqual(lists:sort(S1), lists:sort(S2))).
@@ -64,6 +68,8 @@ groups() ->
             rejected_by_table_prohibitions,
             empty_candidate_ok,
             ruleset_misconfig,
+            prohibition_ruleset_misconfig,
+            ruleset_not_found,
 
             routes_selected_for_low_risk_score,
             routes_selected_for_high_risk_score,
@@ -197,155 +203,183 @@ mock_party_management(SupPid) ->
         [
             {party_management, fun
                 (
-                    'ComputeRoutingRuleset',
+                    'ComputeRouting',
                     {
                         ?ruleset(2),
                         ?terminal_priority_domain_revision,
                         #payproc_Varset{shop_id = ?shop_id_for_ruleset_w_priority_distribution_1}
                     }
                 ) ->
-                    {ok, #domain_RoutingRuleset{
-                        name = <<"">>,
-                        decisions =
-                            {candidates, [
-                                ?candidate(<<"high priority">>, {constant, true}, ?trm(11), 10),
-                                ?candidate(<<"low priority">>, {constant, true}, ?trm(12), 5)
-                            ]}
-                    }};
+                    {ok,
+                        computed(#domain_RoutingRuleset{
+                            name = <<"">>,
+                            decisions =
+                                {candidates, [
+                                    ?candidate(<<"high priority">>, {constant, true}, ?trm(11), 10),
+                                    ?candidate(<<"low priority">>, {constant, true}, ?trm(12), 5)
+                                ]}
+                        })};
                 (
-                    'ComputeRoutingRuleset',
+                    'ComputeRouting',
                     {
                         ?ruleset(2),
                         ?terminal_priority_domain_revision,
                         #payproc_Varset{shop_id = ?shop_id_for_ruleset_w_priority_distribution_2}
                     }
                 ) ->
-                    {ok, #domain_RoutingRuleset{
-                        name = <<"">>,
-                        decisions =
-                            {candidates, [
-                                ?candidate(<<"low priority">>, {constant, true}, ?trm(11), 5),
-                                ?candidate(<<"high priority">>, {constant, true}, ?trm(12), 10)
-                            ]}
-                    }};
+                    {ok,
+                        computed(#domain_RoutingRuleset{
+                            name = <<"">>,
+                            decisions =
+                                {candidates, [
+                                    ?candidate(<<"low priority">>, {constant, true}, ?trm(11), 5),
+                                    ?candidate(<<"high priority">>, {constant, true}, ?trm(12), 10)
+                                ]}
+                        })};
                 (
-                    'ComputeRoutingRuleset',
+                    'ComputeRouting',
                     {
                         ?ruleset(2),
                         ?base_routing_rule_domain_revision,
                         #payproc_Varset{party_ref = ?party_config_ref_for_ruleset_w_no_delegates}
                     }
                 ) ->
-                    {ok, #domain_RoutingRuleset{
-                        name = <<"">>,
-                        decisions =
-                            {delegates, []}
-                    }};
-                ('ComputeRoutingRuleset', {?ruleset(2), DomainRevision, _}) when
+                    {throwing, #payproc_RuleSetMisconfigured{reason = <<"no delegate">>}};
+                (
+                    'ComputeRouting',
+                    {
+                        ?ruleset(2),
+                        ?base_routing_rule_domain_revision,
+                        #payproc_Varset{party_ref = ?party_config_ref_for_missing_ruleset}
+                    }
+                ) ->
+                    {throwing, #payproc_RuleSetNotFound{}};
+                (
+                    'ComputeRouting',
+                    {
+                        ?ruleset(1),
+                        ?base_routing_rule_domain_revision,
+                        #payproc_Varset{party_ref = ?party_config_ref_for_misconfigured_prohibition}
+                    }
+                ) ->
+                    {throwing, #payproc_RuleSetMisconfigured{reason = <<"no delegate">>}};
+                ('ComputeRouting', {?ruleset(2), DomainRevision, _}) when
                     DomainRevision == ?pinned_route_revision
                 ->
-                    {ok, #domain_RoutingRuleset{
-                        name = <<"">>,
-                        decisions =
-                            {candidates, [
-                                ?candidate(
-                                    <<"">>,
-                                    {constant, true},
-                                    ?trm(1),
-                                    0,
-                                    0,
-                                    ?pin([currency, payment_tool, email, card_token, client_ip])
-                                ),
-                                ?candidate(<<"">>, {constant, true}, ?trm(2), 0, 0, ?pin([currency, payment_tool])),
-                                ?candidate(<<"">>, {constant, true}, ?trm(3), 0, 0, ?pin([currency, payment_tool]))
-                            ]}
-                    }};
-                ('ComputeRoutingRuleset', {?ruleset(2), DomainRevision, _}) when
+                    {ok,
+                        computed(#domain_RoutingRuleset{
+                            name = <<"">>,
+                            decisions =
+                                {candidates, [
+                                    ?candidate(
+                                        <<"">>,
+                                        {constant, true},
+                                        ?trm(1),
+                                        0,
+                                        0,
+                                        ?pin([currency, payment_tool, email, card_token, client_ip])
+                                    ),
+                                    ?candidate(<<"">>, {constant, true}, ?trm(2), 0, 0, ?pin([currency, payment_tool])),
+                                    ?candidate(<<"">>, {constant, true}, ?trm(3), 0, 0, ?pin([currency, payment_tool]))
+                                ]}
+                        })};
+                ('ComputeRouting', {?ruleset(2), DomainRevision, _}) when
                     DomainRevision == ?routing_with_fail_rate_domain_revision orelse
                         DomainRevision == ?routing_with_risk_coverage_set_domain_revision orelse
                         DomainRevision == ?base_routing_rule_domain_revision
                 ->
-                    {ok, #domain_RoutingRuleset{
-                        name = <<"">>,
-                        decisions =
-                            {candidates, [
-                                ?candidate({constant, true}, ?trm(1)),
-                                ?candidate({constant, true}, ?trm(2)),
-                                ?candidate({constant, true}, ?trm(3)),
-                                ?candidate({constant, true}, ?trm(4)),
-                                ?candidate({constant, true}, ?trm(7))
-                            ]}
-                    }};
-                ('ComputeRoutingRuleset', {?ruleset(1), ?base_routing_rule_domain_revision, _}) ->
-                    {ok, #domain_RoutingRuleset{
-                        name = <<"">>,
-                        decisions =
-                            {candidates, [
-                                ?candidate({constant, true}, ?trm(3))
-                            ]}
-                    }};
-                ('ComputeRoutingRuleset', {?ruleset(1), DomainRevision, _}) when
+                    {ok,
+                        computed(#domain_RoutingRuleset{
+                            name = <<"">>,
+                            decisions =
+                                {candidates, [
+                                    ?candidate({constant, true}, ?trm(1)),
+                                    ?candidate({constant, true}, ?trm(2)),
+                                    ?candidate({constant, true}, ?trm(3)),
+                                    ?candidate({constant, true}, ?trm(4)),
+                                    ?candidate({constant, true}, ?trm(7))
+                                ]}
+                        })};
+                ('ComputeRouting', {?ruleset(1), ?base_routing_rule_domain_revision, _}) ->
+                    {ok,
+                        computed(#domain_RoutingRuleset{
+                            name = <<"">>,
+                            decisions =
+                                {candidates, [
+                                    ?candidate({constant, true}, ?trm(3))
+                                ]}
+                        })};
+                ('ComputeRouting', {?ruleset(1), DomainRevision, _}) when
                     DomainRevision == ?routing_with_fail_rate_domain_revision orelse
                         DomainRevision == ?routing_with_risk_coverage_set_domain_revision orelse
                         DomainRevision == ?terminal_priority_domain_revision orelse
                         DomainRevision == ?pinned_route_revision
                 ->
-                    {ok, #domain_RoutingRuleset{
-                        name = <<"No prohibition: all candidate is allowed">>,
-                        decisions = {candidates, []}
-                    }};
-                ('ComputeRoutingRuleset', {?ruleset(2), ?empty_allow_revision, _}) ->
-                    {ok, #domain_RoutingRuleset{
-                        name = <<"">>,
-                        decisions =
-                            {candidates, [
-                                ?candidate({constant, true}, ?trm(5))
-                            ]}
-                    }};
-                ('ComputeRoutingRuleset', {?ruleset(1), ?empty_allow_revision, _}) ->
-                    {ok, #domain_RoutingRuleset{
-                        name = <<"No prohibition: all candidate is allowed">>,
-                        decisions = {candidates, []}
-                    }};
-                ('ComputeRoutingRuleset', {?ruleset(2), ?not_reduced_allow_revision, _}) ->
-                    {ok, #domain_RoutingRuleset{
-                        name = <<"">>,
-                        decisions =
-                            {candidates, [
-                                ?candidate({constant, true}, ?trm(6))
-                            ]}
-                    }};
-                ('ComputeRoutingRuleset', {?ruleset(1), ?not_reduced_allow_revision, _}) ->
-                    {ok, #domain_RoutingRuleset{
-                        name = <<"No prohibition: all candidate is allowed">>,
-                        decisions = {candidates, []}
-                    }};
-                ('ComputeRoutingRuleset', {?ruleset(2), ?recurrent_skip_revision, _}) ->
-                    {ok, #domain_RoutingRuleset{
-                        name = <<"">>,
-                        decisions =
-                            {candidates, [
-                                ?candidate({constant, true}, ?trm(8))
-                            ]}
-                    }};
-                ('ComputeRoutingRuleset', {?ruleset(1), ?recurrent_skip_revision, _}) ->
-                    {ok, #domain_RoutingRuleset{
-                        name = <<"No prohibition">>,
-                        decisions = {candidates, []}
-                    }};
-                ('ComputeRoutingRuleset', {?ruleset(2), ?recurrent_no_terms_revision, _}) ->
-                    {ok, #domain_RoutingRuleset{
-                        name = <<"">>,
-                        decisions =
-                            {candidates, [
-                                ?candidate({constant, true}, ?trm(9))
-                            ]}
-                    }};
-                ('ComputeRoutingRuleset', {?ruleset(1), ?recurrent_no_terms_revision, _}) ->
-                    {ok, #domain_RoutingRuleset{
-                        name = <<"No prohibition">>,
-                        decisions = {candidates, []}
-                    }};
+                    {ok,
+                        computed(#domain_RoutingRuleset{
+                            name = <<"No prohibition: all candidate is allowed">>,
+                            decisions = {candidates, []}
+                        })};
+                ('ComputeRouting', {?ruleset(2), ?empty_allow_revision, _}) ->
+                    {ok,
+                        computed(#domain_RoutingRuleset{
+                            name = <<"">>,
+                            decisions =
+                                {candidates, [
+                                    ?candidate({constant, true}, ?trm(5))
+                                ]}
+                        })};
+                ('ComputeRouting', {?ruleset(1), ?empty_allow_revision, _}) ->
+                    {ok,
+                        computed(#domain_RoutingRuleset{
+                            name = <<"No prohibition: all candidate is allowed">>,
+                            decisions = {candidates, []}
+                        })};
+                ('ComputeRouting', {?ruleset(2), ?not_reduced_allow_revision, _}) ->
+                    {ok,
+                        computed(#domain_RoutingRuleset{
+                            name = <<"">>,
+                            decisions =
+                                {candidates, [
+                                    ?candidate({constant, true}, ?trm(6))
+                                ]}
+                        })};
+                ('ComputeRouting', {?ruleset(1), ?not_reduced_allow_revision, _}) ->
+                    {ok,
+                        computed(#domain_RoutingRuleset{
+                            name = <<"No prohibition: all candidate is allowed">>,
+                            decisions = {candidates, []}
+                        })};
+                ('ComputeRouting', {?ruleset(2), ?recurrent_skip_revision, _}) ->
+                    {ok,
+                        computed(#domain_RoutingRuleset{
+                            name = <<"">>,
+                            decisions =
+                                {candidates, [
+                                    ?candidate({constant, true}, ?trm(8))
+                                ]}
+                        })};
+                ('ComputeRouting', {?ruleset(1), ?recurrent_skip_revision, _}) ->
+                    {ok,
+                        computed(#domain_RoutingRuleset{
+                            name = <<"No prohibition">>,
+                            decisions = {candidates, []}
+                        })};
+                ('ComputeRouting', {?ruleset(2), ?recurrent_no_terms_revision, _}) ->
+                    {ok,
+                        computed(#domain_RoutingRuleset{
+                            name = <<"">>,
+                            decisions =
+                                {candidates, [
+                                    ?candidate({constant, true}, ?trm(9))
+                                ]}
+                        })};
+                ('ComputeRouting', {?ruleset(1), ?recurrent_no_terms_revision, _}) ->
+                    {ok,
+                        computed(#domain_RoutingRuleset{
+                            name = <<"No prohibition">>,
+                            decisions = {candidates, []}
+                        })};
                 ('ComputeProviderTerminalTerms', {?prv(2), _, ?base_routing_rule_domain_revision, _}) ->
                     {ok, #domain_ProvisionTermSet{
                         payments = PaymentTerms#domain_PaymentsProvisionTerms{
@@ -433,6 +467,30 @@ mock_party_management(SupPid) ->
         ],
         SupPid
     ).
+
+%% Rulesets in the mock use candidates, the form party management returns them in
+computed(#domain_RoutingRuleset{name = Name, decisions = {candidates, Candidates}}) ->
+    #payproc_ComputedRoutingRuleset{
+        name = Name,
+        entries = [
+            #payproc_ComputedRoutingEntry{
+                description = Description,
+                priority = Priority,
+                weight = Weight,
+                pin = Pin,
+                target = {terminal, TerminalRef},
+                affinity = Affinity
+            }
+         || #domain_RoutingCandidate{
+                description = Description,
+                terminal = TerminalRef,
+                priority = Priority,
+                weight = Weight,
+                pin = Pin,
+                affinity = Affinity
+            } <- Candidates
+        ]
+    }.
 
 mock_fault_detector(SupPid) ->
     hg_mock_helper:mock_services(
@@ -671,9 +729,42 @@ ruleset_misconfig(_C) ->
         payment_tool => {payment_terminal, #domain_PaymentTerminal{payment_service = ?pmt_srv(<<"euroset-ref">>)}}
     },
     ?assertMatch(
-        {misconfiguration, {routing_decisions, {delegates, []}}},
-        route_error(get_routes(payment, PaymentInstitution, VS, Revision, Ctx))
+        #{candidates := [], error := {misconfiguration, {ruleset, ?ruleset(2), <<"no delegate">>}}},
+        get_routes(payment, PaymentInstitution, VS, Revision, Ctx)
     ).
+
+%% The prohibitions are computed after the routes are collected: their misconfiguration is
+%% returned as the error of the result too
+-spec prohibition_ruleset_misconfig(config()) -> test_return().
+prohibition_ruleset_misconfig(_C) ->
+    ?assertMatch(
+        #{candidates := [], error := {misconfiguration, {ruleset, ?ruleset(1), <<"no delegate">>}}},
+        get_base_routes(?party_config_ref_for_misconfigured_prohibition)
+    ).
+
+-spec ruleset_not_found(config()) -> test_return().
+ruleset_not_found(_C) ->
+    ?assertMatch(
+        #{candidates := [], error := {misconfiguration, {ruleset, ?ruleset(2), not_found}}},
+        get_base_routes(?party_config_ref_for_missing_ruleset)
+    ).
+
+%% Routes of a payment that gets through every step before the prohibitions
+get_base_routes(PartyConfigRef) ->
+    Currency = ?cur(<<"RUB">>),
+    PaymentTool = {payment_terminal, #domain_PaymentTerminal{payment_service = ?pmt_srv(<<"euroset-ref">>)}},
+    VS = #{
+        category => ?cat(1),
+        currency => Currency,
+        cost => ?PROVIDER_MIN_ALLOWED,
+        payment_tool => PaymentTool,
+        party_config_ref => PartyConfigRef,
+        flow => instant,
+        risk_score => low
+    },
+    Revision = ?base_routing_rule_domain_revision,
+    PaymentInstitution = hg_domain:get(Revision, {payment_institution, ?pinst(1)}),
+    get_routes(payment, PaymentInstitution, VS, Revision, #{currency => Currency, payment_tool => PaymentTool}).
 
 -spec routes_selected_for_low_risk_score(config()) -> test_return().
 routes_selected_for_low_risk_score(C) ->
@@ -1081,9 +1172,6 @@ get_routes(Predestination, PaymentInstitution, VS, Revision, Ctx) ->
         payment_institution => PaymentInstitution,
         pin_context => Ctx
     }).
-
-route_error(RoutingCtx) ->
-    maps:get(error, RoutingCtx, undefined).
 
 fd_value(FailureRate) ->
     1.0 - FailureRate.

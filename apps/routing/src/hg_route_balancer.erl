@@ -8,33 +8,37 @@
 -type route() :: hg_route:t().
 -type terminal_priority_rating() :: integer().
 -type availability_condition() :: integer().
--type route_groups_by_priority() :: #{{availability_condition(), terminal_priority_rating()} => [route()]}.
+-type route_groups_by_priority() :: #{
+    {availability_condition(), terminal_priority_rating()} => [{pos_integer(), route()}]
+}.
 
 %%
 
+%% Keeps the order of routes.
 -spec fill([route()]) -> [route()].
 fill(Routes) ->
     FilteredRouteGroups = lists:foldr(
         fun group_routes_by_priority/2,
         #{},
-        Routes
+        lists:zip(lists:seq(1, length(Routes)), Routes)
     ),
-    balance_route_groups(FilteredRouteGroups).
+    [Route || {_, Route} <- lists:keysort(1, balance_route_groups(FilteredRouteGroups))].
 
--spec group_routes_by_priority(route(), Acc :: route_groups_by_priority()) -> route_groups_by_priority().
-group_routes_by_priority(Route, SortedRoutes) ->
+-spec group_routes_by_priority({pos_integer(), route()}, Acc :: route_groups_by_priority()) ->
+    route_groups_by_priority().
+group_routes_by_priority({_Index, Route} = Item, SortedRoutes) ->
     Priority = hg_route:priority(Route),
     #{availability_condition := ACond} = hg_route:fd_score(Route),
     Key = {ACond, Priority},
     Routes = maps:get(Key, SortedRoutes, []),
-    SortedRoutes#{Key => [Route | Routes]}.
+    SortedRoutes#{Key => [Item | Routes]}.
 
--spec balance_route_groups(route_groups_by_priority()) -> [route()].
+-spec balance_route_groups(route_groups_by_priority()) -> [{pos_integer(), route()}].
 balance_route_groups(RouteGroups) ->
     maps:fold(
-        fun(_Priority, Routes, Acc) ->
-            NewRoutes = set_routes_random_condition(Routes),
-            NewRoutes ++ Acc
+        fun(_Priority, Items, Acc) ->
+            {Indices, Routes} = lists:unzip(Items),
+            lists:zip(Indices, set_routes_random_condition(Routes)) ++ Acc
         end,
         [],
         RouteGroups

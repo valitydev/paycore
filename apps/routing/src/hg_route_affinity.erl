@@ -69,7 +69,8 @@ affinity_routing_test_() ->
         ?_assertEqual(2, choose([test_affinity(1)], [B])),
         ?_assertEqual(2, choose(History, [hg_route:set_availability(0, 0.0, A), B])),
         ?_assertEqual(2, choose(History, [hg_route:set_conversion(0, 0.0, A), B])),
-        ?_assertEqual(1, choose(History, [A, hg_route:set_priority(100, B)])),
+        %% Affinity is compared after priority
+        ?_assertEqual(2, choose(History, [A, hg_route:set_priority(100, B)])),
         ?_assertEqual([1], lists:usort([choose([test_affinity(1)], [A, B]) || _ <- lists:seq(1, 1000)])),
         ?_test(assert_distribution([], [A, B], [1, 2])),
         ?_test(assert_distribution([], [A, B, C], [1, 2, 3]))

@@ -20,6 +20,8 @@
     account/2,
     latest_rejected_error/1,
     set_choosen/3,
+    set_choice_levels/2,
+    choice_levels/1,
     choosen_route/1,
     set_error/2,
     error/1,
@@ -46,6 +48,7 @@
     error => error() | undefined,
     choosen_route => hg_route:t() | undefined,
     choice_meta => map() | undefined,
+    choice_levels => [routing:choice_level()],
     route_limits => limits() | undefined,
     route_scores => scores() | undefined
 }.
@@ -150,6 +153,15 @@ set_choosen(Route, ChoiceMeta, Ctx) ->
         choosen_route => Route,
         choice_meta => ChoiceMeta
     }.
+
+%% How the route was chosen among nested rulesets, level by level; empty without them.
+-spec set_choice_levels([routing:choice_level()], t()) -> t().
+set_choice_levels(Levels, Ctx) ->
+    Ctx#{choice_levels => Levels}.
+
+-spec choice_levels(t()) -> [routing:choice_level()].
+choice_levels(Ctx) ->
+    maps:get(choice_levels, Ctx, []).
 
 -spec choosen_route(t()) -> hg_route:t() | undefined.
 choosen_route(#{choosen_route := ChoosenRoute}) ->

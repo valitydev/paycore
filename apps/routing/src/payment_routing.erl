@@ -10,7 +10,6 @@
 -export([callbacks/0]).
 -export([compute_ruleset/3]).
 -export([resolve_terminal/2]).
--export([validate_candidate/1]).
 -export([fill_accepted/4]).
 -export([fill_blacklist/2]).
 -export([fill_fd_overrides/2]).
@@ -39,14 +38,13 @@
 -type misconfiguration_error() :: hg_route_collector:get_routes_error().
 -export_type([get_route_params/0, limits/0, route_scores/0, scores/0]).
 -export([get_routes/1, steps/1, select/2, prepare_log_message/1, get_logger_metadata/2]).
+-export([marshal_choice/1]).
 
 -spec prepare_log_message(misconfiguration_error()) -> {io:format(), [term()]}.
-prepare_log_message({misconfiguration, {routing_decisions, Details}}) ->
-    {"PaymentRoutingDecisions couldn't be reduced to candidates, ~p", [Details]};
-prepare_log_message({misconfiguration, {routing_candidate, Candidate}}) ->
-    {"PaymentRoutingCandidate couldn't be reduced, ~p", [Candidate]};
 prepare_log_message({misconfiguration, {payment_routing_rules, empty}}) ->
-    {"PaymentRoutingRules are empty", []}.
+    {"PaymentRoutingRules are empty", []};
+prepare_log_message({misconfiguration, {ruleset, RuleSetRef, Reason}}) ->
+    {"PaymentRoutingRuleset couldn't be computed, ref: ~p, reason: ~ts", [RuleSetRef, Reason]}.
 
 -spec get_logger_metadata(routing:route_choice_context(), hg_route:revision()) -> LoggerFormattedMetadata :: map().
 get_logger_metadata(RouteChoiceContext, Revision) ->
@@ -77,9 +75,16 @@ format_logger_metadata(Meta, Route, Revision) when
         affinity_enabled => hg_route:affinity(Route) =/= undefined
     }).
 
+%% A misconfigured ruleset may surface in any step that computes one, prohibitions too: it
+%% is returned as the error of the result, the way the collect step returns its own.
 -spec get_routes(get_route_params()) -> routing_ctx:t().
 get_routes(Params) ->
-    routing:run(routing_ctx:new([]), steps(Params)).
+    try
+        routing:run(routing_ctx:new([]), steps(Params))
+    catch
+        throw:{misconfiguration, _Reason} = Error ->
+            routing_ctx:set_error(Error, routing_ctx:new([]))
+    end.
 
 -spec steps(get_route_params()) -> [routing:step()].
 steps(
@@ -131,6 +136,36 @@ build_route_selection_context(ChosenRoute, ChoiceMeta, Ctx) ->
         route_scores => build_route_scores(ExplainableRoutes)
     }.
 
+%% Levels of a choice among nested rulesets for InvoicePaymentRouteChanged.choice, none
+%% without them.
+-spec marshal_choice([routing:choice_level()]) -> [dmsl_payproc_thrift:'RouteChoiceLevel'()] | undefined.
+marshal_choice([]) ->
+    undefined;
+marshal_choice(Levels) ->
+    [
+        #payproc_RouteChoiceLevel{
+            path = [marshal_choice_ruleset(Delegate) || Delegate <- Path],
+            options = [marshal_choice_option(Option) || Option <- Options]
+        }
+     || #{path := Path, options := Options} <- Levels
+    ].
+
+marshal_choice_option(#{route := Route, scores := Scores, chosen := Chosen} = Option) ->
+    #payproc_RouteChoiceOption{
+        route = hg_route:to_payment_route(Route),
+        ruleset = hg_maybe:apply(fun marshal_choice_ruleset/1, maps:get(delegate, Option, undefined)),
+        scores = Scores,
+        is_chosen = Chosen
+    }.
+
+marshal_choice_ruleset(#{entry := Entry, ruleset_ref := RuleSetRef} = Delegate) ->
+    #payproc_RouteChoiceRuleset{
+        ref = RuleSetRef,
+        name = maps:get(name, Delegate, undefined),
+        description = maps:get(description, Delegate, undefined),
+        entry = Entry
+    }.
+
 build_route_scores(Routes) ->
     lists:foldl(
         fun(Route, Acc) ->
@@ -147,32 +182,34 @@ build_route_scores(Routes) ->
 callbacks() ->
     #{
         compute_ruleset => fun compute_ruleset/3,
-        resolve_terminal => fun resolve_terminal/2,
-        validate_candidate => fun validate_candidate/1
+        resolve_terminal => fun resolve_terminal/2
     }.
 
 -spec compute_ruleset(dmsl_domain_thrift:'RoutingRulesetRef'(), varset(), revision()) ->
-    {ok, dmsl_domain_thrift:'RoutingRuleset'()}.
+    {ok, dmsl_payproc_thrift:'ComputedRoutingRuleset'()}.
 compute_ruleset(RuleSetRef, VS, Revision) ->
     {Client, Context} = get_party_client(),
-    party_client_thrift:compute_routing_ruleset(
-        RuleSetRef,
-        Revision,
-        hg_varset:prepare_varset(VS),
-        Client,
-        Context
-    ).
+    case
+        party_client_thrift:compute_routing(
+            RuleSetRef,
+            Revision,
+            hg_varset:prepare_varset(VS),
+            Client,
+            Context
+        )
+    of
+        {error, #payproc_RuleSetMisconfigured{reason = Reason}} ->
+            throw({misconfiguration, {ruleset, RuleSetRef, Reason}});
+        {error, #payproc_RuleSetNotFound{}} ->
+            throw({misconfiguration, {ruleset, RuleSetRef, not_found}});
+        {ok, _} = Result ->
+            Result
+    end.
 
 -spec resolve_terminal(hg_route:terminal_ref(), revision()) -> {ok, hg_route:provider_ref()}.
 resolve_terminal(TerminalRef, Revision) ->
     #domain_Terminal{provider_ref = ProviderRef} = hg_domain:get(Revision, {terminal, TerminalRef}),
     {ok, ProviderRef}.
-
--spec validate_candidate(dmsl_domain_thrift:'RoutingCandidate'()) -> ok | no_return().
-validate_candidate(#domain_RoutingCandidate{allowed = {constant, true}}) ->
-    ok;
-validate_candidate(Candidate) ->
-    throw({misconfiguration, {routing_candidate, Candidate}}).
 
 %% FIXME `hg_inspector` is from another (hellgate) app that requires this one
 %% (routing). Thus it must not use it here, but vice versa.

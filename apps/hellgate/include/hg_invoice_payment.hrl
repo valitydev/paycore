@@ -26,6 +26,10 @@
     terminal_affinities :: undefined | [dmsl_customer_thrift:'TerminalAffinity'()],
     route_affinity = false :: boolean(),
     affinity_ttl :: dmsl_domain_thrift:'RoutingAffinityTtl'() | undefined,
+    affinity_max_failures :: integer() | undefined,
+    %% Number of the latest routing attempt. A route change that only reports exhausted
+    %% candidates isn't an attempt.
+    attempt = 0 :: non_neg_integer(),
     cascade_recurrent_tokens :: undefined | hg_customer_client:cascade_tokens(),
     opts :: undefined | hg_invoice_payment:opts(),
     repair_scenario :: undefined | hg_invoice_repair:scenario(),
@@ -35,6 +39,10 @@
     allocation :: undefined | hg_allocation:allocation(),
     route_limits = #{} :: payment_routing:limits(),
     route_scores = #{} :: payment_routing:scores(),
+    %% How the route of the latest attempt was chosen among nested rulesets.
+    route_choice :: undefined | [dmsl_payproc_thrift:'RouteChoiceLevel'()],
+    %% The latest route change only reports exhausted candidates: no route was chosen.
+    routes_exhausted = false :: boolean(),
     shop_limit_status = undefined :: undefined | initialized | finalized,
     exchange_context :: undefined | hg_invoice_payment:exchange_context()
 }).

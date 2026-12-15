@@ -24,6 +24,10 @@
 -export([set_affinity_rank/2]).
 -export([affinity_rank/1]).
 -export([pin_hash/1]).
+-export([pin_identity/1]).
+-export([chain/1]).
+-export([set_chain/2]).
+-export([as_delegate/2]).
 -export([fd_overrides/1]).
 -export([fd_score/1]).
 -export([blacklisted/1]).
@@ -58,6 +62,8 @@
     route_data := route_data(),
     pin_hash => non_neg_integer(),
     routing_pin => dmsl_domain_thrift:'RoutingPin'(),
+    chain => [delegate()],
+    delegate_ref => ruleset_ref(),
     affinity => dmsl_domain_thrift:'RoutingAffinity'(),
     fd_overrides => fd_overrides(),
     rejection_reason => route_rejection_reason(),
@@ -88,6 +94,23 @@
 
 -type score() :: #domain_PaymentRouteScores{}.
 
+-type ruleset_ref() :: dmsl_domain_thrift:'RoutingRulesetRef'().
+
+%% An entry of RoutingRuleset.entries that refers to another ruleset (RoutingTarget.ruleset).
+%% A route keeps the delegates above its candidate, starting from the root ruleset. Siblings may
+%% refer to the same ruleset with different settings, so a delegate is told apart from its
+%% siblings by the position of its entry.
+-type delegate() :: #{
+    entry := pos_integer(),
+    ruleset_ref := ruleset_ref(),
+    name => binary(),
+    description => binary(),
+    priority := integer(),
+    weight := integer(),
+    routing_pin => dmsl_domain_thrift:'RoutingPin'(),
+    pin_hash => non_neg_integer()
+}.
+
 -export_type([t/0]).
 -export_type([revision/0]).
 -export_type([route_data/0]).
@@ -96,6 +119,7 @@
 -export_type([payment_route/0]).
 -export_type([rejected_route/0]).
 -export_type([score/0]).
+-export_type([delegate/0]).
 -export_type([exchange_context/0]).
 
 %%
@@ -213,6 +237,36 @@ affinity_rank(#{route_data := Data}) ->
 -spec pin_hash(t()) -> non_neg_integer().
 pin_hash(Route) ->
     maps:get(pin_hash, Route, 0).
+
+%% Identifies a route among pinned siblings. A delegate is identified by its ruleset,
+%% so the choice among siblings doesn't depend on what is chosen inside the ruleset.
+-spec pin_identity(t()) -> term().
+pin_identity(#{delegate_ref := RuleSetRef} = Route) ->
+    {pin_hash(Route), RuleSetRef};
+pin_identity(Route) ->
+    {pin_hash(Route), provider_ref(Route), terminal_ref(Route)}.
+
+-spec chain(t()) -> [delegate()].
+chain(Route) ->
+    maps:get(chain, Route, []).
+
+-spec set_chain([delegate()], t()) -> t().
+set_chain([], Route) ->
+    maps:remove(chain, Route);
+set_chain(Chain, Route) ->
+    Route#{chain => Chain}.
+
+%% The route chosen inside a delegate's ruleset competes with the delegate's siblings
+%% with the delegate's own priority, weight and pin, but keeps its own scores otherwise.
+-spec as_delegate(delegate(), t()) -> t().
+as_delegate(#{ruleset_ref := RuleSetRef, priority := Priority, weight := Weight} = Delegate, Route) ->
+    set_weight(
+        Weight,
+        set_priority(Priority, Route#{
+            pin_hash => maps:get(pin_hash, Delegate, 0),
+            delegate_ref => RuleSetRef
+        })
+    ).
 
 -spec fd_overrides(t()) -> fd_overrides().
 fd_overrides(#{fd_overrides := FdOverrides}) ->

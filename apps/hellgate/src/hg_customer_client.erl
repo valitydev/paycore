@@ -19,7 +19,7 @@
 -export([link_bank_card/2]).
 -export([find_or_create_customer_by_email/2]).
 -export([get_terminal_affinities/1]).
--export([bind_terminal_affinity/5]).
+-export([record_attempt/6]).
 
 -export_type([cascade_tokens/0]).
 -export_type([payment_ref/0]).
@@ -134,41 +134,44 @@ get_terminal_affinities(CustomerID) ->
             []
     end.
 
-%% The payment reference is the binding's idempotency key: a repeat call by the same
-%% payment returns the existing record without moving it to the tail of the history.
-%% The field is required, so an incomplete reference fails here, not in the serialiser
--spec bind_terminal_affinity(
+%% cubasty uses (payment, attempt) as the idempotency key: a repeated call returns what the
+%% first one did, so a retried machine step doesn't record the attempt twice. The payment
+%% reference is required, so an incomplete one fails here rather than in the serialiser.
+-spec record_attempt(
     dmsl_customer_thrift:'CustomerID'(),
-    dmsl_domain_thrift:'PaymentRoute'(),
-    dmsl_domain_thrift:'RoutingAffinityTtl'() | undefined,
+    party_ref(),
     payment_ref(),
-    party_ref()
-) -> ok | {error, customer_not_found | invalid_request}.
-bind_terminal_affinity(
+    pos_integer(),
+    dmsl_domain_thrift:'PaymentRoute'(),
+    dmsl_domain_thrift:'RoutingAffinity'() | undefined
+) -> {ok, dmsl_customer_thrift:'TerminalAffinity'() | undefined} | {error, customer_not_found | invalid_request}.
+record_attempt(
     CustomerID,
-    #domain_PaymentRoute{provider = Provider, terminal = Terminal},
-    Ttl,
+    #domain_PartyConfigRef{} = PartyRef,
     {InvoiceID, PaymentID},
-    #domain_PartyConfigRef{} = PartyRef
-) when is_binary(InvoiceID), is_binary(PaymentID) ->
-    Params = #customer_TerminalAffinityParams{
+    Attempt,
+    #domain_PaymentRoute{provider = Provider, terminal = Terminal},
+    Affinity
+) when is_binary(InvoiceID), is_binary(PaymentID), is_integer(Attempt) ->
+    Params = #customer_RecordAttemptParams{
         customer_id = CustomerID,
+        party_ref = PartyRef,
+        operation = {payment, #customer_PaymentRef{invoice_id = InvoiceID, payment_id = PaymentID}},
+        attempt = Attempt,
         provider_ref = Provider,
         terminal_ref = Terminal,
-        ttl = Ttl,
-        payment = #customer_PaymentRef{invoice_id = InvoiceID, payment_id = PaymentID},
-        party_ref = PartyRef
+        affinity = Affinity
     },
-    case call(customer_management, 'BindTerminalAffinity', {Params}) of
-        {ok, _} ->
-            ok;
+    case call(customer_management, 'RecordAttempt', {Params}) of
+        {ok, #customer_RecordedAttempt{affinity = Bound}} ->
+            {ok, Bound};
         %% A Customer deleted mid-payment; a retry would get the same answer
         {exception, #customer_CustomerNotFound{}} ->
             {error, customer_not_found};
         %% A request cubasty rejects, such as a payment already recorded for another Customer:
         %% a retry would get the same answer too, but it points at a bug worth seeing
         {exception, #base_InvalidRequest{errors = Errors}} ->
-            _ = logger:error("Terminal affinity bind rejected: ~p", [Errors]),
+            _ = logger:error("Payment attempt record rejected: ~p", [Errors]),
             {error, invalid_request}
     end.
 
@@ -271,61 +274,66 @@ customer_calls_test_() ->
         [
             ?_test(customer_calls_fail()),
             ?_test(customer_calls_answers()),
-            ?_test(bind_terminal_affinity_payment_ref())
+            ?_test(record_attempt_params())
         ]}.
 
-bind_affinity(Ttl) ->
-    bind_terminal_affinity(
+record_attempt(Affinity) ->
+    record_attempt(
         <<"customer">>,
+        #domain_PartyConfigRef{id = <<"party">>},
+        {<<"invoice">>, <<"payment">>},
+        2,
         #domain_PaymentRoute{
             provider = #domain_ProviderRef{id = 1}, terminal = #domain_TerminalRef{id = 1}
         },
-        Ttl,
-        {<<"invoice">>, <<"payment">>},
-        #domain_PartyConfigRef{id = <<"party">>}
+        Affinity
     ).
 
-%% The payment reference is the idempotency key on the cubasty side: if it does not
-%% arrive in the params, a retried machine step becomes indistinguishable from a new
-%% successful payment
--dialyzer({nowarn_function, bind_terminal_affinity_payment_ref/0}).
-bind_terminal_affinity_payment_ref() ->
+%% The payment and the attempt number are cubasty's idempotency key. Without them in the
+%% params, cubasty couldn't tell a retried machine step from a new attempt.
+-dialyzer({nowarn_function, record_attempt_params/0}).
+record_attempt_params() ->
     Self = self(),
-    ok = meck:expect(woody_client, call, fun({_Service, 'BindTerminalAffinity', {Params}}, _, _) ->
+    Bound = #customer_TerminalAffinity{
+        provider_ref = #domain_ProviderRef{id = 1},
+        terminal_ref = #domain_TerminalRef{id = 1},
+        bind_seq = 1,
+        bound_at = <<"2026-01-01T00:00:00Z">>,
+        last_used_at = <<"2026-01-01T00:00:00Z">>
+    },
+    ok = meck:expect(woody_client, call, fun({_Service, 'RecordAttempt', {Params}}, _, _) ->
         Self ! {params, Params},
-        {ok, #customer_TerminalAffinity{
-            provider_ref = #domain_ProviderRef{id = 1},
-            terminal_ref = #domain_TerminalRef{id = 1},
-            bind_seq = 1,
-            bound_at = <<"2026-01-01T00:00:00Z">>,
-            last_used_at = <<"2026-01-01T00:00:00Z">>
-        }}
+        {ok, #customer_RecordedAttempt{affinity = Bound}}
     end),
-    ?assertEqual(ok, bind_affinity({since_bound, 3600})),
+    Affinity = #domain_RoutingAffinity{ttl = {since_bound, 3600}, max_failures = 3},
+    ?assertEqual({ok, Bound}, record_attempt(Affinity)),
     receive
         {params, Params} ->
             ?assertEqual(
-                #customer_TerminalAffinityParams{
+                #customer_RecordAttemptParams{
                     customer_id = <<"customer">>,
+                    party_ref = #domain_PartyConfigRef{id = <<"party">>},
+                    operation =
+                        {payment, #customer_PaymentRef{invoice_id = <<"invoice">>, payment_id = <<"payment">>}},
+                    attempt = 2,
                     provider_ref = #domain_ProviderRef{id = 1},
                     terminal_ref = #domain_TerminalRef{id = 1},
-                    ttl = {since_bound, 3600},
-                    payment = #customer_PaymentRef{invoice_id = <<"invoice">>, payment_id = <<"payment">>},
-                    party_ref = #domain_PartyConfigRef{id = <<"party">>}
+                    affinity = Affinity
                 },
                 Params
             )
-    after 0 -> error(bind_not_called)
+    after 0 -> error(record_not_called)
     end,
     %% A required field: the client does not send an incomplete reference at all
     ?assertError(
         function_clause,
-        bind_terminal_affinity(
+        record_attempt(
             <<"customer">>,
-            #domain_PaymentRoute{provider = #domain_ProviderRef{id = 1}, terminal = #domain_TerminalRef{id = 1}},
-            undefined,
+            #domain_PartyConfigRef{id = <<"party">>},
             {<<"invoice">>, undefined},
-            #domain_PartyConfigRef{id = <<"party">>}
+            1,
+            #domain_PaymentRoute{provider = #domain_ProviderRef{id = 1}, terminal = #domain_TerminalRef{id = 1}},
+            undefined
         )
     ).
 
@@ -335,7 +343,7 @@ customer_calls_fail() ->
     Calls = [
         fun() -> find_or_create_customer_by_email(#domain_PartyConfigRef{id = <<"party">>}, <<"a@b.c">>) end,
         fun() -> get_terminal_affinities(<<"customer">>) end,
-        fun() -> bind_affinity(undefined) end,
+        fun() -> record_attempt(undefined) end,
         fun() ->
             add_payment(<<"customer">>, <<"invoice">>, <<"payment">>, #domain_PartyConfigRef{id = <<"party">>})
         end,
@@ -364,10 +372,10 @@ customer_calls_answers() ->
         {exception, #base_InvalidRequest{errors = [<<"invalid email">>]}}
     end),
     ?assertEqual(undefined, find_or_create_customer_by_email(#domain_PartyConfigRef{id = <<"party">>}, <<"a@b.c">>)),
-    ?assertEqual({error, invalid_request}, bind_affinity(undefined)),
+    ?assertEqual({error, invalid_request}, record_attempt(undefined)),
     ok = meck:expect(woody_client, call, fun(_, _, _) -> {exception, #customer_CustomerNotFound{}} end),
     ?assertEqual([], get_terminal_affinities(<<"customer">>)),
-    ?assertEqual({error, customer_not_found}, bind_affinity(undefined)),
+    ?assertEqual({error, customer_not_found}, record_attempt(undefined)),
     ?assertEqual(
         ok, add_payment(<<"customer">>, <<"invoice">>, <<"payment">>, #domain_PartyConfigRef{id = <<"party">>})
     ),
