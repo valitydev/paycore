@@ -592,6 +592,18 @@ domain_config(Config, Options) ->
                     ?ruleset(?PAYINST1_ROUTING_POLICIES + 60)
                 ),
                 delegate(
+                    condition(cost_in, {600100, <<"RUB">>}),
+                    ?ruleset(?PAYINST1_ROUTING_POLICIES + 70)
+                ),
+                delegate(
+                    condition(cost_in, {600200, <<"RUB">>}),
+                    ?ruleset(?PAYINST1_ROUTING_POLICIES + 72)
+                ),
+                delegate(
+                    condition(cost_in, {600300, <<"RUB">>}),
+                    ?ruleset(?PAYINST1_ROUTING_POLICIES + 74)
+                ),
+                delegate(
                     condition(cost_in, {1357, <<"RUB">>}),
                     ?ruleset(?PAYINST1_ROUTING_POLICIES + 41)
                 ),
@@ -826,6 +838,53 @@ domain_config(Config, Options) ->
                 candidate({constant, true}, ?trm(4100), 1000),
                 candidate({constant, true}, ?trm(6000), 4000)
             ]}
+        ),
+
+        %% Rulesets with entries. Terminal 501 succeeds, terminals 401, 601 and 1001 fail with
+        %% authorization_error.
+
+        %% Priorities are compared within a ruleset: the pool competes with its own priority
+        %% and wins, though its terminal has a lower priority than the sibling terminal.
+        routing_entries_ruleset(
+            ?ruleset(?PAYINST1_ROUTING_POLICIES + 70),
+            [
+                entry(condition(cost_in, {0, 1000, <<"RUB">>}), {terminal, ?trm(601)}, 5000),
+                entry({constant, true}, {terminal, ?trm(401)}, 3000),
+                entry({constant, true}, {ruleset, ?ruleset(?PAYINST1_ROUTING_POLICIES + 71)}, 4000)
+            ]
+        ),
+
+        routing_entries_ruleset(
+            ?ruleset(?PAYINST1_ROUTING_POLICIES + 71),
+            [
+                entry({constant, true}, {terminal, ?trm(501)}, 1000),
+                entry({constant, true}, {terminal, ?trm(1001)}, 500)
+            ]
+        ),
+
+        %% The pool stays chosen while it has untried terminals
+        routing_entries_ruleset(
+            ?ruleset(?PAYINST1_ROUTING_POLICIES + 72),
+            [
+                entry({constant, true}, {ruleset, ?ruleset(?PAYINST1_ROUTING_POLICIES + 73)}, 4000),
+                entry({constant, true}, {terminal, ?trm(501)}, 1000)
+            ]
+        ),
+
+        routing_entries_ruleset(
+            ?ruleset(?PAYINST1_ROUTING_POLICIES + 73),
+            [
+                entry({constant, true}, {terminal, ?trm(401)}, 2000),
+                entry({constant, true}, {terminal, ?trm(1001)}, 1000)
+            ]
+        ),
+
+        %% A withdrawal has no category, so the condition can't be reduced
+        routing_entries_ruleset(
+            ?ruleset(?PAYINST1_ROUTING_POLICIES + 74),
+            [
+                entry({condition, {category_is, ?cat(1)}}, {terminal, ?trm(501)}, 1000)
+            ]
         ),
 
         routing_ruleset(
@@ -1777,6 +1836,22 @@ routing_ruleset(Ref, Name, Decisions) ->
             decisions = Decisions
         }
     }}.
+
+routing_entries_ruleset(?ruleset(ID) = Ref, Entries) ->
+    {routing_rules, #domain_RoutingRulesObject{
+        ref = Ref,
+        data = #domain_RoutingRuleset{
+            name = genlib:format("Withdrawal Ruleset #~B", [ID]),
+            entries = Entries
+        }
+    }}.
+
+entry(Allowed, Target, Priority) ->
+    #domain_RoutingEntry{
+        allowed = Allowed,
+        target = Target,
+        priority = Priority
+    }.
 
 condition(cost_in, {CostExact, Currency}) ->
     {condition,
