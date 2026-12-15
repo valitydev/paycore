@@ -35,7 +35,7 @@ services:
     command: /sbin/init
 
   dmt:
-    image: ghcr.io/valitydev/dominant-v2:sha-2c163ce-epic-XYZ-652-routing_groups
+    image: ghcr.io/valitydev/dominant-v2:sha-25875ff
     command: /opt/dmt/bin/dmt foreground
     environment:
       DMT_KAFKA_ENABLED: "0"
