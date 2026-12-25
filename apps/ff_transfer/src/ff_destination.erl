@@ -70,7 +70,8 @@
 
 -type event() ::
     {created, destination()}
-    | {account, ff_account:event()}.
+    | {account, ff_account:event()}
+    | {resource_changed, resource()}.
 
 -type create_error() ::
     {party, notfound}
@@ -219,6 +220,8 @@ apply_event(Ev, State) ->
 
 apply_event_({created, Destination}, undefined) ->
     Destination;
+apply_event_({resource_changed, Resource}, Destination) ->
+    Destination#{resource := Resource};
 apply_event_({status_changed, S}, Destination) ->
     Destination#{status => S};
 apply_event_({account, Ev}, #{account := Account} = Destination) ->

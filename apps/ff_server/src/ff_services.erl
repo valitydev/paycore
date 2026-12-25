@@ -24,6 +24,8 @@ get_service(withdrawal_repairer) ->
     {fistful_wthd_thrift, 'Repairer'};
 get_service(deposit_repairer) ->
     {fistful_deposit_thrift, 'Repairer'};
+get_service(destination_repairer) ->
+    {fistful_destination_thrift, 'Repairer'};
 get_service(destination_management) ->
     {fistful_destination_thrift, 'Management'};
 get_service(source_management) ->
@@ -54,6 +56,8 @@ get_service_path(withdrawal_repairer) ->
     "/v1/repair/withdrawal";
 get_service_path(deposit_repairer) ->
     "/v1/repair/deposit";
+get_service_path(destination_repairer) ->
+    "/v1/repair/destination";
 get_service_path(destination_management) ->
     "/v1/destination";
 get_service_path(source_management) ->

@@ -28,12 +28,14 @@
 
 -type repair_error() :: ff_repair:repair_error().
 -type repair_response() :: ff_repair:repair_response().
+-type repair_call_error() :: ff_machine_lib:repair_call_error().
 
 -export_type([id/0]).
 -export_type([st/0]).
 -export_type([event/0]).
 -export_type([repair_error/0]).
 -export_type([repair_response/0]).
+-export_type([repair_call_error/0]).
 -export_type([params/0]).
 -export_type([event_range/0]).
 
@@ -43,6 +45,7 @@
 -export([get/1]).
 -export([get/2]).
 -export([events/2]).
+-export([repair/2]).
 
 %% Accessors
 
@@ -93,6 +96,11 @@ get(ID, {After, Limit}) ->
     | {error, notfound}.
 events(ID, {After, Limit}) ->
     ff_machine_lib:events(?NS, ID, {After, Limit}, notfound).
+
+-spec repair(id(), ff_repair:scenario()) ->
+    {ok, repair_response()} | {error, repair_call_error()}.
+repair(ID, Scenario) ->
+    ff_machine_lib:repair(?NS, ID, Scenario).
 
 %% Accessors
 
