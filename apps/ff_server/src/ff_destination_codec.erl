@@ -69,6 +69,8 @@ marshal(timestamped_change, {ev, Timestamp, Change}) ->
     };
 marshal(change, {created, Destination}) ->
     {created, marshal(create_change, Destination)};
+marshal(change, {resource_changed, Resource}) ->
+    {resource_changed, marshal(resource, Resource)};
 marshal(change, {account, AccountChange}) ->
     {account, marshal(account_change, AccountChange)};
 marshal(change, {status_changed, StatusChange}) ->
@@ -110,7 +112,7 @@ unmarshal({list, T}, V) ->
 unmarshal(repair_scenario, {add_events, #destination_AddEventsRepair{events = Events, action = Action}}) ->
     {add_events,
         genlib_map:compact(#{
-            events => unmarshal({list, change}, Events),
+            events => [unmarshal(change, Event#destination_Event.change) || Event <- Events],
             action => maybe_unmarshal(complex_action, Action)
         })};
 unmarshal(timestamped_change, TimestampedChange) ->
@@ -119,6 +121,8 @@ unmarshal(timestamped_change, TimestampedChange) ->
     {ev, Timestamp, Change};
 unmarshal(change, {created, Destination}) ->
     {created, unmarshal(destination, Destination)};
+unmarshal(change, {resource_changed, Resource}) ->
+    {resource_changed, unmarshal(resource, Resource)};
 unmarshal(change, {account, AccountChange}) ->
     {account, unmarshal(account_change, AccountChange)};
 unmarshal(change, {status, StatusChange}) ->

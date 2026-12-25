@@ -91,6 +91,7 @@ get_listener_child_spec(WrapperOpts) ->
             endpoint(withdrawal_session_repairer, ff_withdrawal_session_repair),
             endpoint(withdrawal_repairer, ff_withdrawal_repair),
             endpoint(deposit_repairer, ff_deposit_repair),
+            endpoint(destination_repairer, ff_destination_repair),
             endpoint(progressor_trace, ff_progressor_trace_handler)
         ],
         wrapper => {ff_woody_wrapper, WrapperOpts},

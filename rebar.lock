@@ -69,7 +69,7 @@
   0},
  {<<"fistful_proto">>,
   {git,"https://github.com/valitydev/fistful-proto.git",
-       {ref,"d06ab8f085c24b35d1f5ed07a60697d358654b6f"}},
+       {ref,"d7f7a1e5ad3ab5317ebc34be33cc584cc2f37db3"}},
   0},
  {<<"genlib">>,
   {git,"https://github.com/valitydev/genlib.git",

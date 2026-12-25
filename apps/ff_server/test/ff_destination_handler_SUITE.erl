@@ -21,6 +21,7 @@
 -export([create_digital_wallet_destination_ok/1]).
 -export([create_generic_destination_ok/1]).
 -export([trace_destination_test/1]).
+-export([repair_resource_changed_test/1]).
 
 -type config() :: ct_helper:config().
 -type test_case_name() :: ct_helper:test_case_name().
@@ -40,7 +41,8 @@ groups() ->
             create_ripple_wallet_destination_ok,
             create_digital_wallet_destination_ok,
             create_generic_destination_ok,
-            trace_destination_test
+            trace_destination_test,
+            repair_resource_changed_test
         ]}
     ].
 
@@ -183,6 +185,48 @@ trace_destination_test(C) ->
     ] = ff_trace_ct:body_json(InitBody),
     ok.
 
+-spec repair_resource_changed_test(config()) -> test_return().
+repair_resource_changed_test(C) ->
+    Resource =
+        {bank_card, #fistful_base_ResourceBankCard{
+            bank_card = #fistful_base_BankCard{
+                token = <<"original-token">>,
+                cardholder_name = <<"Original Holder">>
+            }
+        }},
+    {ok, Original = #destination_DestinationState{id = ID}} = create_destination_ok(Resource, C),
+    NS = ff_destination_machine:namespace(),
+    % Destination rejects calls; this fails only the machine created by this test.
+    {error, {exception, error, {unexpected_call, break_for_repair}}} =
+        prg_machine:call(NS, ID, break_for_repair),
+    {error, failed} = prg_machine:call(NS, ID, break_for_repair),
+    NewResource =
+        {bank_card, #fistful_base_ResourceBankCard{
+            bank_card = #fistful_base_BankCard{
+                token = <<"replacement-token">>,
+                bin = <<"123456">>,
+                masked_pan = <<"7890">>
+            }
+        }},
+    Scenario =
+        {add_events, #destination_AddEventsRepair{
+            events = [
+                #destination_Event{
+                    event_id = 0,
+                    occured_at = <<"2026-01-01T00:00:00Z">>,
+                    change = {resource_changed, NewResource}
+                }
+            ]
+        }},
+    {ok, ok} = call_repair({ID, Scenario}),
+    Expected = Original#destination_DestinationState{resource = NewResource},
+    {ok, Expected} = call_service('Get', {ID, #fistful_base_EventRange{}}),
+    {ok, [#destination_Event{event_id = 3, change = {resource_changed, NewResource}}]} =
+        call_service('GetEvents', {ID, #fistful_base_EventRange{'after' = 2}}),
+    % Reading alone does not prove recovery: a working machine must reject repair.
+    {exception, #fistful_MachineAlreadyWorking{}} = call_repair({ID, Scenario}),
+    ok.
+
 %%----------------------------------------------------------------------
 %%  Internal functions
 %%----------------------------------------------------------------------
@@ -221,6 +265,14 @@ create_destination_ok(AuthData, Resource, _C) ->
     Account = Dst#destination_DestinationState.account,
     #'fistful_base_CurrencyRef'{symbolic_code = Currency} = Account#account_Account.currency,
     {ok, #destination_DestinationState{}} = call_service('Get', {ID, #'fistful_base_EventRange'{}}).
+
+call_repair(Args) ->
+    Service = {fistful_destination_thrift, 'Repairer'},
+    Client = ff_woody_client:new(#{
+        url => <<"http://localhost:8022/v1/repair/destination">>,
+        event_handler => ff_woody_event_handler
+    }),
+    ff_woody_client:call(Client, {Service, 'Repair', Args}).
 
 call_service(Fun, Args) ->
     Service = {fistful_destination_thrift, 'Management'},
