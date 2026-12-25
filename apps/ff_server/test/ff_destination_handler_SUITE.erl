@@ -208,13 +208,16 @@ repair_resource_changed_test(C) ->
                 masked_pan = <<"7890">>
             }
         }},
-    Scenario = {add_events, #destination_AddEventsRepair{
-        events = [#destination_Event{
-            event_id = 0,
-            occured_at = <<"2026-01-01T00:00:00Z">>,
-            change = {resource_changed, NewResource}
-        }]
-    }},
+    Scenario =
+        {add_events, #destination_AddEventsRepair{
+            events = [
+                #destination_Event{
+                    event_id = 0,
+                    occured_at = <<"2026-01-01T00:00:00Z">>,
+                    change = {resource_changed, NewResource}
+                }
+            ]
+        }},
     {ok, ok} = call_repair({ID, Scenario}),
     Expected = Original#destination_DestinationState{resource = NewResource},
     {ok, Expected} = call_service('Get', {ID, #fistful_base_EventRange{}}),
